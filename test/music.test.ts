@@ -1,0 +1,557 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
+import { defeatMusic } from "@/index"
+
+const BOT = { id: "900", username: "bot", discriminator: "0", global_name: null, avatar: null }
+const MSG = {
+  id: "m1",
+  channel_id: "c1",
+  guild_id: "g1",
+  author: { id: "175928847299117063", username: "alice", global_name: "Alice" },
+}
+
+const track = (id: string, length = 180_000, isStream = false) => ({
+  encoded: `enc:${id}`,
+  info: {
+    identifier: id,
+    isSeekable: !isStream,
+    author: "artist",
+    length,
+    isStream,
+    position: 0,
+    title: id,
+    uri: `https://tracks.test/${id}`,
+    artworkUrl: null,
+    isrc: null,
+    sourceName: "youtube",
+  },
+  pluginInfo: {},
+  userData: {},
+})
+
+const load = (identifier: string, base: string) => {
+  if (identifier === `${base}/playlist`)
+    return {
+      loadType: "playlist",
+      data: {
+        info: { name: "Mix", selectedTrack: -1 },
+        pluginInfo: {},
+        tracks: ["p1", "p2", "p3"].map((t) => track(t)),
+      },
+    }
+  if (identifier.startsWith(`${base}/track/`))
+    return { loadType: "track", data: track(identifier.split("/").at(-1) ?? "") }
+  if (identifier.endsWith(":empty")) return { loadType: "empty", data: {} }
+  if (identifier.endsWith(":fail"))
+    return { loadType: "error", data: { message: "boom", severity: "common", cause: "x" } }
+  const q = identifier.slice(identifier.indexOf(":") + 1)
+  if (q.startsWith("live")) return { loadType: "search", data: [track(q, 9_999_999, true)] }
+  const length = Number(q.match(/\d+$/)?.[0] ?? 180) * 1000
+  return { loadType: "search", data: [track(q, length), track(`${q}-b`), track(`${q}-c`)] }
+}
+
+interface Req {
+  method: string
+  path: string
+  query: string
+  body: Record<string, unknown> | undefined
+}
+
+const until = async (cond: () => unknown, ms = 3000) => {
+  const end = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting")
+    await Bun.sleep(5)
+  }
+}
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  for (const c of cleanups.splice(0)) c()
+})
+
+const setup = async (options: { failSession?: boolean; attach?: boolean } = {}) => {
+  const requests: Req[] = []
+  const handshakes: Headers[] = []
+  const sockets: Bun.ServerWebSocket<unknown>[] = []
+  let sessions = 0
+  let resumed = false
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req, srv) {
+      const url = new URL(req.url)
+      if (url.pathname === "/v4/websocket") {
+        if (req.headers.get("authorization") !== "pw") return new Response("no", { status: 401 })
+        handshakes.push(req.headers)
+        return srv.upgrade(req) ? undefined : new Response("no upgrade", { status: 400 })
+      }
+      if (req.headers.get("authorization") !== "pw") return Response.json({ message: "Unauthorized" }, { status: 401 })
+      const text = await req.text()
+      requests.push({
+        method: req.method,
+        path: url.pathname,
+        query: url.search,
+        body: text ? JSON.parse(text) : undefined,
+      })
+      if (url.pathname === "/v4/loadtracks")
+        return Response.json(load(url.searchParams.get("identifier") ?? "", `http://localhost:${srv.port}`))
+      if (req.method === "DELETE") return new Response(null, { status: 204 })
+      if (options.failSession && /^\/v4\/sessions\/[^/]+$/.test(url.pathname))
+        return Response.json({ message: "session broke" }, { status: 500 })
+      return Response.json({})
+    },
+    websocket: {
+      open(ws) {
+        sockets.push(ws)
+        ws.send(JSON.stringify({ op: "ready", resumed, sessionId: `s${++sessions}` }))
+      },
+      message() {},
+    },
+  })
+  const base = `http://localhost:${server.port}`
+  const ext = defeatMusic({ url: `${base}/`, password: "pw" })
+  const errors: unknown[] = []
+  const client = new DefeatClient({ token: "t", extensions: [ext], onError: (e) => errors.push(e) })
+  cleanups.push(() => {
+    ext.lavalink.close()
+    server.stop(true)
+  })
+  const events: { type: string; event: Record<string, unknown> }[] = []
+  client.emit = (type, data) => {
+    events.push({ type, event: data?.event as Record<string, unknown> })
+  }
+  const dispatch = (event: string, data: unknown) => {
+    for (const l of client.listeners) l(event, data, 0)
+  }
+  const gateway: { op: number; d: { guild_id: string; channel_id: string | null; self_deaf: boolean } }[] = []
+  client.gatewaySend = (op, d) => {
+    const v = d as (typeof gateway)[number]["d"]
+    gateway.push({ op, d: v })
+    if (op !== 4 || !v.channel_id) return
+    setTimeout(() => {
+      dispatch("VOICE_STATE_UPDATE", {
+        guild_id: v.guild_id,
+        channel_id: v.channel_id,
+        user_id: BOT.id,
+        session_id: "vs1",
+      })
+      dispatch("VOICE_SERVER_UPDATE", { guild_id: v.guild_id, token: "vt", endpoint: "voice.test:443" })
+    }, 1)
+  }
+  if (options.attach !== false) {
+    client.user = BOT as never
+    ext.lavalink.attach(client)
+    await until(() => ext.lavalink.connected)
+  }
+  const exec = async (code: string) =>
+    (await run(compile(code, client.registry), {
+      data: { client, container: new Container(), message: MSG, args: [] },
+      net: { allowPrivate: true },
+    })) ?? ""
+  const push = (m: Record<string, unknown>) => sockets.at(-1)?.send(JSON.stringify({ guildId: "g1", ...m }))
+  const playerPatches = () => requests.filter((r) => r.method === "PATCH" && r.path.includes("/players/"))
+  const lastBody = () => playerPatches().at(-1)?.body
+  const p = () => ext.lavalink.players.get("g1")
+  const current = () => p()?.current?.info.title
+  const titles = () => p()?.queue.map((t) => t.info.title)
+  const end = (id: string, reason = "finished") =>
+    push({ op: "event", type: "TrackEndEvent", track: track(id), reason })
+  const typed = (type: string) => events.filter((e) => e.type === type)
+  return {
+    ext,
+    client,
+    server,
+    base,
+    requests,
+    handshakes,
+    sockets,
+    events,
+    errors,
+    gateway,
+    dispatch,
+    exec,
+    push,
+    playerPatches,
+    lastBody,
+    p,
+    current,
+    titles,
+    end,
+    typed,
+    setResumed: (v: boolean) => {
+      resumed = v
+    },
+  }
+}
+
+describe("connection", () => {
+  test("opens the websocket with the Lavalink headers and sets up resuming", async () => {
+    const t = await setup()
+    const h = t.handshakes[0]
+    expect(h?.get("authorization")).toBe("pw")
+    expect(h?.get("user-id")).toBe(BOT.id)
+    expect(h?.get("client-name")).toBe("defeat.music/1.0.0")
+    expect(h?.get("session-id")).toBeNull()
+    expect(t.ext.lavalink.sessionId).toBe("s1")
+    await until(() => t.requests.some((r) => r.path === "/v4/sessions/s1"))
+    expect(t.requests.find((r) => r.path === "/v4/sessions/s1")).toMatchObject({
+      method: "PATCH",
+      body: { resuming: true, timeout: 60 },
+    })
+    expect(await t.exec("$musicConnected")).toBe("true")
+  })
+
+  test("connects on a READY dispatch", async () => {
+    const t = await setup({ attach: false })
+    t.ext.lavalink.attach(t.client)
+    expect(t.ext.lavalink.connected).toBe(false)
+    t.dispatch("READY", { user: BOT })
+    await until(() => t.ext.lavalink.connected)
+    expect(t.handshakes[0]?.get("user-id")).toBe(BOT.id)
+  })
+
+  test("reports a failing session update instead of leaving it unhandled", async () => {
+    const t = await setup({ failSession: true })
+    await until(() => t.errors.length > 0)
+    expect(String(t.errors[0])).toContain("session broke")
+  })
+
+  test("reconnects with its session and restores every player", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;song]")
+    await t.exec("$setVolume[50]$toggleFilters[nightcore]")
+    Object.assign(t.p() ?? {}, { position: 30_000, positionAt: Date.now() })
+    t.sockets[0]?.close()
+    await until(() => t.ext.lavalink.sessionId === "s2", 4000)
+    expect(t.handshakes[1]?.get("session-id")).toBe("s1")
+    await until(() => t.requests.some((r) => r.path === "/v4/sessions/s2/players/g1"))
+    const restore = t.requests.find((r) => r.path === "/v4/sessions/s2/players/g1")?.body
+    expect(restore).toMatchObject({
+      voice: { sessionId: "vs1", token: "vt", endpoint: "voice.test:443", channelId: "v1" },
+      track: { encoded: "enc:song" },
+      volume: 50,
+      paused: false,
+      filters: { timescale: { speed: 1.25, pitch: 1.25, rate: 1 } },
+    })
+    expect(restore?.position).toBeGreaterThanOrEqual(30_000)
+    expect(restore?.position).toBeLessThan(40_000)
+  })
+})
+
+describe("$playTrack", () => {
+  test("joins voice, sends the voice state and plays the first search result", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;hello world]")
+    expect(t.gateway).toEqual([
+      { op: 4, d: { guild_id: "g1", channel_id: "v1", self_mute: false, self_deaf: true } as never },
+    ])
+    expect(t.requests.find((r) => r.path === "/v4/loadtracks")?.query).toBe(
+      `?identifier=${encodeURIComponent("ytsearch:hello world")}`,
+    )
+    const [voice, play] = t.playerPatches()
+    expect(voice?.path).toBe("/v4/sessions/s1/players/g1")
+    expect(voice?.query).toBe("?noReplace=false")
+    expect(voice?.body).toEqual({
+      voice: { sessionId: "vs1", token: "vt", endpoint: "voice.test:443", channelId: "v1" },
+    })
+    expect(play?.body).toEqual({ track: { encoded: "enc:hello world" }, paused: false })
+    expect(t.current()).toBe("hello world")
+    expect(t.titles()).toEqual([])
+    expect(await t.exec("$trackInfo[requester]")).toBe(MSG.author.id)
+    expect(await t.exec("$hasPlayer|$isTrackPlaying")).toBe("true|true")
+  })
+
+  test("uses the given search engine", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;x;scsearch]")
+    expect(t.requests.find((r) => r.path === "/v4/loadtracks")?.query).toBe("?identifier=scsearch%3Ax")
+  })
+
+  test("adds every track of a playlist", async () => {
+    const t = await setup()
+    await t.exec(`$playTrack[v1;${t.base}/playlist]`)
+    expect(t.current()).toBe("p1")
+    expect(t.titles()).toEqual(["p2", "p3"])
+  })
+
+  test("loads a URL as one track", async () => {
+    const t = await setup()
+    await t.exec(`$playTrack[v1;${t.base}/track/abc]`)
+    expect(t.requests.find((r) => r.path === "/v4/loadtracks")?.query).toBe(
+      `?identifier=${encodeURIComponent(`${t.base}/track/abc`)}`,
+    )
+    expect(t.current()).toBe("abc")
+  })
+
+  test("joins only once and queues while a track plays", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$playTrack[v1;c]")
+    expect(t.gateway.length).toBe(1)
+    expect(t.current()).toBe("a")
+    expect(t.titles()).toEqual(["b", "c"])
+  })
+
+  test("errors on empty and failed loads without joining", async () => {
+    const t = await setup()
+    await expect(t.exec("$playTrack[v1;empty]")).rejects.toThrow('Nothing found for "empty"')
+    await expect(t.exec("$playTrack[v1;fail]")).rejects.toThrow('Could not load "fail": boom')
+    await expect(t.exec("$playTrack[v1; ]")).rejects.toThrow("needs something to search for")
+    expect(t.gateway).toEqual([])
+    expect(t.p()).toBeUndefined()
+  })
+
+  test("$searchTrack lists results", async () => {
+    const t = await setup()
+    expect(JSON.parse(await t.exec("$searchTrack[q;2]")).map((x: { title: string }) => x.title)).toEqual(["q", "q-b"])
+  })
+})
+
+describe("queue", () => {
+  test("$queue, $queueLength, $trackInfo and $queueDuration", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a100]$playTrack[v1;b20]$playTrack[v1;c30]$playTrack[v1;d40]")
+    expect(await t.exec("$queueLength")).toBe("3")
+    expect(JSON.parse(await t.exec("$queue")).map((x: { title: string }) => x.title)).toEqual(["b20", "c30", "d40"])
+    expect(JSON.parse(await t.exec("$queue[2;1]")).map((x: { title: string }) => x.title)).toEqual(["c30"])
+    expect(await t.exec("$trackInfo[title]|$trackInfo[title;1]|$trackInfo[title;3]|$trackInfo[title;-1]")).toBe(
+      "a100|b20|d40|d40",
+    )
+    expect(await t.exec("$trackInfo[title;9]")).toBe("")
+    expect(JSON.parse(await t.exec("$trackInfo"))).toMatchObject({
+      title: "a100",
+      length: 100_000,
+      requester: MSG.author.id,
+    })
+    const left = Number(await t.exec("$queueDuration"))
+    expect(left).toBeLessThanOrEqual(190_000)
+    expect(left).toBeGreaterThan(189_000)
+  })
+
+  test("$trackInfo[;-1] falls back to the current track and streams count no duration", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;live]")
+    expect(await t.exec("$trackInfo[title;-1]|$queueDuration")).toBe("live|0")
+  })
+
+  test("a finished track starts the next one, and queueEnd follows the last", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]")
+    t.push({ op: "event", type: "TrackStartEvent", track: track("a") })
+    await until(() => t.typed("trackStart").length === 1)
+    expect(t.typed("trackStart")[0]?.event).toMatchObject({
+      guild_id: "g1",
+      channel_id: "c1",
+      voice_channel_id: "v1",
+      track: { title: "a" },
+    })
+    t.end("a")
+    await until(() => t.current() === "b")
+    expect(t.lastBody()).toEqual({ track: { encoded: "enc:b" }, paused: false })
+    expect(t.typed("trackEnd")[0]?.event).toMatchObject({ track: { title: "a" }, reason: "finished" })
+    t.end("b")
+    await until(() => t.typed("queueEnd").length === 1)
+    expect(t.current()).toBeUndefined()
+    expect(JSON.parse(await t.exec("$queueHistory")).map((x: { title: string }) => x.title)).toEqual(["b", "a"])
+  })
+
+  test("loop track replays the track and loop queue cycles it", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$setLoopMode[track]")
+    expect(await t.exec("$getLoopMode")).toBe("track")
+    const before = t.playerPatches().length
+    t.end("a")
+    await until(() => t.playerPatches().length > before)
+    expect(t.current()).toBe("a")
+    expect(t.lastBody()).toEqual({ track: { encoded: "enc:a" }, paused: false })
+    await t.exec("$setLoopMode[queue]")
+    t.end("a")
+    await until(() => t.current() === "b")
+    expect(t.titles()).toEqual(["a"])
+    t.end("b")
+    await until(() => t.current() === "a")
+    expect(t.titles()).toEqual(["b"])
+    expect(t.typed("queueEnd")).toEqual([])
+  })
+
+  test("a track that fails to load is not replayed by loop track", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$setLoopMode[track]")
+    t.end("a", "loadFailed")
+    await until(() => t.current() === "b")
+  })
+
+  test("trackError on exceptions, and a stuck track moves on", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]")
+    t.push({
+      op: "event",
+      type: "TrackExceptionEvent",
+      track: track("a"),
+      exception: { message: "bad", severity: "common" },
+    })
+    await until(() => t.typed("trackError").length === 1)
+    expect(t.typed("trackError")[0]?.event).toMatchObject({ track: { title: "a" }, error: "bad" })
+    expect(t.current()).toBe("a")
+    t.push({ op: "event", type: "TrackStuckEvent", track: track("a"), thresholdMs: 1000 })
+    await until(() => t.current() === "b")
+    expect(t.typed("trackError")[1]?.event).toMatchObject({ error: "The track got stuck" })
+  })
+
+  test("playerUpdate sets the position and ping", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$pauseTrack")
+    t.push({ op: "playerUpdate", state: { time: Date.now(), position: 12_345, connected: true, ping: 42 } })
+    await until(() => t.p()?.ping === 42)
+    expect(await t.exec("$playerPosition|$musicPing")).toBe("12345|42")
+  })
+
+  test("$removeTrack, $moveTrack, $clearQueue and $shuffleQueue", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$playTrack[v1;c]$playTrack[v1;d]")
+    expect(JSON.parse(await t.exec("$removeTrack[2]")).title).toBe("c")
+    await t.exec("$moveTrack[2;1]")
+    expect(t.titles()).toEqual(["d", "b"])
+    await t.exec("$shuffleQueue")
+    expect(t.titles()?.toSorted()).toEqual(["b", "d"])
+    await expect(t.exec("$removeTrack[5]")).rejects.toThrow("no track at position 5, the queue has 2")
+    await t.exec("$clearQueue")
+    expect(await t.exec("$queueLength")).toBe("0")
+  })
+})
+
+describe("controls", () => {
+  test("$skipTrack plays the next track and emits trackEnd for the replaced one", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$playTrack[v1;c]$playTrack[v1;d]")
+    await t.exec("$skipTrack")
+    expect(t.current()).toBe("b")
+    expect(t.lastBody()).toEqual({ track: { encoded: "enc:b" }, paused: false })
+    t.end("a", "replaced")
+    await until(() => t.typed("trackEnd").length === 1)
+    expect(t.typed("trackEnd")[0]?.event).toMatchObject({ track: { title: "a" }, reason: "replaced" })
+    expect(t.current()).toBe("b")
+    await t.exec("$skipTrack[2]")
+    expect(t.current()).toBe("d")
+    await expect(t.exec("$skipTrack[0]")).rejects.toThrow("amount must be 1 or more")
+  })
+
+  test("$skipTrack past the end stops the player and ends the queue", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$skipTrack")
+    expect(t.current()).toBeUndefined()
+    expect(t.lastBody()).toEqual({ track: { encoded: null } })
+    expect(t.typed("queueEnd").length).toBe(1)
+    await expect(t.exec("$skipTrack")).rejects.toThrow("$skipTrack needs a track to be playing")
+  })
+
+  test("$skipTo jumps to a queue position", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$playTrack[v1;c]$playTrack[v1;d]")
+    await t.exec("$skipTo[3]")
+    expect(t.current()).toBe("d")
+    expect(t.titles()).toEqual([])
+    await expect(t.exec("$skipTo[1]")).rejects.toThrow("no track at position 1")
+  })
+
+  test("$playPrevious plays the last track again and requeues the current one", async () => {
+    const t = await setup()
+    await expect(t.exec("$playPrevious")).rejects.toThrow("needs a music player")
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$skipTrack")
+    await t.exec("$playPrevious")
+    expect(t.current()).toBe("a")
+    expect(t.titles()).toEqual(["b"])
+    expect(t.lastBody()).toEqual({ track: { encoded: "enc:a" }, paused: false })
+    await expect(t.exec("$playPrevious")).rejects.toThrow("no track has played yet")
+  })
+
+  test("$stopTrack clears the queue and stops", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$stopTrack")
+    expect(t.current()).toBeUndefined()
+    expect(t.titles()).toEqual([])
+    expect(t.lastBody()).toEqual({ track: { encoded: null } })
+    expect(t.p()).toBeDefined()
+  })
+
+  test("$leaveMusic leaves voice and destroys the player", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$leaveMusic")
+    expect(t.gateway.at(-1)).toEqual({
+      op: 4,
+      d: { guild_id: "g1", channel_id: null, self_mute: false, self_deaf: false } as never,
+    })
+    expect(t.requests.at(-1)).toMatchObject({ method: "DELETE", path: "/v4/sessions/s1/players/g1" })
+    expect(await t.exec("$hasPlayer")).toBe("false")
+  })
+
+  test("pause, resume, seek and volume", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$pauseTrack")
+    expect(t.lastBody()).toEqual({ paused: true })
+    expect(t.playerPatches().at(-1)?.query).toBe("")
+    expect(await t.exec("$isPaused|$isTrackPlaying")).toBe("true|false")
+    const n = t.playerPatches().length
+    await t.exec("$pauseTrack")
+    expect(t.playerPatches().length).toBe(n)
+    await t.exec("$resumeTrack")
+    expect(t.lastBody()).toEqual({ paused: false })
+    await t.exec("$seekTrack[60000]")
+    expect(t.lastBody()).toEqual({ position: 60_000 })
+    await t.exec("$seekTrack[999999999]")
+    expect(t.lastBody()).toEqual({ position: 180_000 })
+    await t.exec("$seekTrack[-5]")
+    expect(t.lastBody()).toEqual({ position: 0 })
+    await t.exec("$setVolume[250]")
+    expect(t.lastBody()).toEqual({ volume: 250 })
+    expect(await t.exec("$getVolume")).toBe("250")
+    await expect(t.exec("$setVolume[1001]")).rejects.toThrow("from 0 to 1000, got 1001")
+    await expect(t.exec("$setVolume[-1]")).rejects.toThrow("from 0 to 1000")
+    await expect(t.exec("$setVolume[1.5]")).rejects.toThrow("whole number")
+  })
+
+  test("a stream cannot be seeked", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;live]")
+    await expect(t.exec("$seekTrack[10]")).rejects.toThrow("cannot be seeked")
+  })
+
+  test("playerDisconnect when the bot leaves the voice channel", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]")
+    t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: null, user_id: BOT.id, session_id: "vs1" })
+    expect(t.typed("playerDisconnect")[0]?.event).toMatchObject({ guild_id: "g1", voice_channel_id: "v1" })
+    expect(t.p()).toBeUndefined()
+    await until(() => t.requests.some((r) => r.method === "DELETE"))
+  })
+
+  test("other users' voice states are ignored", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]")
+    t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: null, user_id: "1", session_id: "x" })
+    expect(t.typed("playerDisconnect")).toEqual([])
+    expect(t.p()).toBeDefined()
+  })
+})
+
+describe("filters", () => {
+  test("$toggleFilters, $setFilter and $clearFilters send the merged filters", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$toggleFilters[nightcore;8d]")
+    expect(t.lastBody()).toEqual({
+      filters: { timescale: { speed: 1.25, pitch: 1.25, rate: 1 }, rotation: { rotationHz: 0.2 } },
+    })
+    expect(await t.exec("$getFilters|$isFilterEnabled[8d]|$isFilterEnabled[karaoke]")).toBe(
+      '["nightcore","8d"]|true|false',
+    )
+    await t.exec("$toggleFilters[nightcore]")
+    expect(t.lastBody()).toEqual({ filters: { rotation: { rotationHz: 0.2 } } })
+    await t.exec('$setFilter[timescale;{"speed":1.1}]')
+    expect(t.lastBody()).toEqual({ filters: { rotation: { rotationHz: 0.2 }, timescale: { speed: 1.1 } } })
+    await t.exec("$setFilter[timescale]")
+    expect(t.lastBody()).toEqual({ filters: { rotation: { rotationHz: 0.2 } } })
+    await expect(t.exec("$setFilter[volume;nope]")).rejects.toThrow("volume needs JSON")
+    await t.exec("$setFilter[volume;0.5]$clearFilters")
+    expect(t.lastBody()).toEqual({ filters: {} })
+    expect(await t.exec("$getFilters")).toBe("[]")
+  })
+})

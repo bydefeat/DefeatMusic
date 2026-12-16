@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: DefeatMusic
+      - name: Checkout DefeatScript (SHA-256 repository)
+        run: |
+          git init -q --object-format=sha256 DefeatScript
+          cd DefeatScript
+          git remote add origin https://github.com/bydefeat/DefeatScript
+          git fetch -q --depth=1 origin main
+          git checkout -q --detach FETCH_HEAD
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: What is left to release?
+        id: version
+        working-directory: DefeatMusic
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          new=true
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" >/dev/null 2>&1 && new=false
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          publish=true
+          npm view "$(node -p 'require("./package.json").name')@$version" version >/dev/null 2>&1 && publish=false
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          if [ "$new" = true ] || [ "$publish" = true ]; then echo "work=true" >> "$GITHUB_OUTPUT"; else echo "work=false" >> "$GITHUB_OUTPUT"; fi
+      - run: bun install --frozen-lockfile && bun run build
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatScript
+      - run: bun install --frozen-lockfile
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatMusic
+      - run: bun run lint
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatMusic
+      - run: bun run typecheck
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatMusic
+      - run: bun test
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatMusic
+      - run: bun run build
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatMusic
+      - run: node test/smoke.mjs
+        if: steps.version.outputs.work == 'true'
+        working-directory: DefeatMusic
+      - name: Create the tag and the GitHub release
+        if: steps.version.outputs.new == 'true'
+        working-directory: DefeatMusic
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          awk -v h="## $v" '$0 == h { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DefeatMusic $v" --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Publish to npm
+        if: steps.version.outputs.publish == 'true'
+        working-directory: DefeatMusic
+        run: |
+          npm install -g npm@latest
+          if npm publish --access public; then exit 0; fi
+          echo "::warning::Not published to npm: set up trusted publishing for this package on npmjs.com (GitHub Actions, this repository, workflow release.yml), or add an NPM_TOKEN secret for the first publish. The next push to main, or Actions, Release, Run workflow, tries again."
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
