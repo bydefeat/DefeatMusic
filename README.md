@@ -105,8 +105,9 @@ Events are commands too:
 | `password` | required | `lavalink.server.password` from `application.yml`. |
 | `search` | `ytsearch` | Search source for queries that are not URLs: `ytsearch`, `ytmsearch`, `scsearch`, or one a plugin adds (`spsearch`, ...). |
 | `resumeTimeout` | `60000` | Milliseconds Lavalink keeps the players playing after the connection drops, waiting for the bot to resume. |
+| `maxQueue` | `1000` | Most tracks a guild's queue holds. A playlist is cut to fit, and `$playTrack` errors when the queue is full. |
 
-`defeatMusic()` returns the extension with `lavalink`, the JavaScript side (`players`, `connected`, `load`, `rest`, ...). The connection opens when the bot logs in and reconnects with backoff (up to 30 seconds). `definitions()` returns the extension's functions without connecting, for tools such as the language server.
+`defeatMusic()` returns the extension with `lavalink`, the JavaScript side (`players`, `connected`, `load`, `rest`, ...). The connection opens when the bot logs in and reconnects with backoff (up to 30 seconds); each failed attempt is reported to the client's `onError`. If Lavalink refuses the password (401 or 403), it is reported and the extension stops reconnecting until the next `login()`. `client.destroy()` closes the connection and cancels the reconnect. A player is removed when the bot is removed from its guild. `definitions()` returns the extension's functions without connecting, for tools such as the language server.
 
 ## Functions
 
@@ -116,16 +117,16 @@ Arguments with `?` are optional. Positions in the queue start at 1. Times are in
 
 | Function | |
 | --- | --- |
-| `$playTrack[voice channel;query;source?]` | joins the channel and queues a URL (a playlist queues all its tracks) or the first search result; plays it if nothing is playing. `source` overrides the `search` option. URLs follow DefeatScript's network policy |
+| `$playTrack[voice channel;query;source?]` | joins the channel and queues a URL (a playlist queues all its tracks) or the first search result; plays it if nothing is playing. `source` overrides the `search` option and must be a search source such as `ytsearch` or `scsearch` (letters ending in `search`) or the `search` option itself. URLs follow DefeatScript's network policy |
 | `$searchTrack[query;limit?;source?]` | up to `limit` (10) tracks, without queueing them |
 | `$skipTrack[amount?]` `$skipTo[position]` | skip to the next track, or to a position |
 | `$playPrevious` | plays the last track again; the current one goes back to the front of the queue |
 | `$stopTrack` | stops and clears the queue, but stays in the channel |
-| `$leaveMusic` | leaves the channel and removes the player |
+| `$leaveMusic` | leaves the channel and removes the player; does nothing without a player |
 | `$pauseTrack` `$resumeTrack` `$isPaused` `$isTrackPlaying` `$hasPlayer` | |
 | `$seekTrack[ms]` `$playerPosition` | |
 | `$setVolume[volume]` `$getVolume` | 0 to 1000, 100 is normal |
-| `$setLoopMode[none\|track\|queue]` `$getLoopMode` | |
+| `$setLoopMode[none\|track\|queue]` `$getLoopMode` | `$setLoopMode` needs a player. With `queue`, skipped tracks go round to the end of the queue, and a track that failed to load or got stuck is dropped |
 
 ### Queue
 
