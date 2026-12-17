@@ -106,11 +106,11 @@ Events are commands too:
 | `search` | `ytsearch` | Search source for queries that are not URLs: `ytsearch`, `ytmsearch`, `scsearch`, or one a plugin adds (`spsearch`, ...). |
 | `resumeTimeout` | `60000` | Milliseconds Lavalink keeps the players playing after the connection drops, waiting for the bot to resume. |
 | `maxQueue` | `1000` | Most tracks a guild's queue holds. A playlist is cut to fit, and `$playTrack` errors when the queue is full. |
-| `requestsPerMinute` | `30` | Most `$playTrack` and `$searchTrack` calls a guild (a user outside a guild) makes in a rolling minute, so one guild cannot flood the shared Lavalink server. Over it they error, saying how many seconds to wait, without asking Lavalink. `0` turns it off. |
+| `requestsPerMinute` | `30` | Most `$playTrack`, `$searchTrack`, `$skipTrack`, `$skipTo`, `$playPrevious` and `$seekTrack` calls a guild (a user outside a guild) makes in a rolling minute, so one guild cannot flood the shared Lavalink server. Over it they error, saying how many seconds to wait, without asking Lavalink. `0` turns it off. |
 
 `defeatMusic()` returns the extension with `lavalink`, the JavaScript side (`players`, `connected`, `load`, `rest`, ...). The connection opens when the bot logs in and reconnects with backoff (up to 30 seconds); each failed attempt is reported to the client's `onError`. If Lavalink refuses the password (401 or 403), it is reported and the extension stops reconnecting until the next `login()`. `client.destroy()` closes the connection and cancels the reconnect. A player is removed when the bot is removed from its guild.
 
-The extension and DefeatScript's own voice functions (`$joinVC`, `$playAudio`, ...) cannot share a guild: the bot has one voice connection per guild. While the bot is in a voice channel of a guild that the extension did not join (with `$joinVC`, for example), `$playTrack` there errors and asks for `$leaveVC` first. Calling `$joinVC` in a guild where music plays breaks the music player, so use `$leaveMusic` first. If joining fails after the bot entered the channel, `$playTrack` leaves it again.
+The extension and DefeatScript's own voice functions (`$joinVC`, `$playAudio`, ...) cannot share a guild: the bot has one voice connection per guild. While the bot is in a voice channel of a guild that the extension did not join (with `$joinVC`, for example), `$playTrack` there errors and asks for `$leaveVC` first. While a music player exists in a guild, `$joinVC` and `$leaveVC` there error and ask for `$leaveMusic` first. If joining fails after the bot entered the channel, `$playTrack` leaves it again.
 
 `definitions()` returns the extension's functions without connecting, for tools such as the language server.
 

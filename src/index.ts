@@ -111,8 +111,6 @@ export const MUSIC_EVENTS = ["trackStart", "trackEnd", "trackError", "queueEnd",
 
 const view = (t: Track): Record<string, Value> => ({ ...t.info, requester: t.requester })
 
-const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)))
-
 const at = (p: Player, ms: number) => {
   p.position = ms
   p.positionAt = Date.now()
@@ -149,19 +147,23 @@ export class Lavalink {
   }
 
   private readonly listener = (event: string, data: unknown) => this.dispatch(event, data)
+  private readonly guard = (guild: string) => (this.players.has(guild) ? "@bydefeat/defeat.music" : undefined)
 
   attach(client: DefeatClient): void {
     if (this.client !== client) {
       this.client?.listeners.delete(this.listener)
+      this.client?.voiceGuards.delete(this.guard)
       this.client = client
       client.listeners.add(this.listener)
     }
+    client.voiceGuards.add(this.guard)
     this.closed = false
     if (client.user) this.connect(client.user.id)
   }
 
   close(): void {
     this.closed = true
+    this.client?.voiceGuards.delete(this.guard)
     clearTimeout(this.timer)
     const ws = this.ws
     this.ws = undefined
@@ -238,18 +240,21 @@ export class Lavalink {
   }
 
   private event(p: Player, m: Record<string, unknown>): void {
-    const track = p.current
+    const sent = m.track as LavalinkTrack | undefined
+    const live = !!sent && p.current?.encoded === sent.encoded
+    const track = live
+      ? p.current
+      : ([...p.queue, ...p.history].findLast((t) => t.encoded === sent?.encoded) ??
+        (sent && { ...sent, requester: null }))
     switch (m.type) {
       case "TrackStartEvent":
-        at(p, 0)
+        if (live) at(p, 0)
         if (track) this.emit("trackStart", p, { track: view(track) })
         break
       case "TrackEndEvent": {
         const reason = m.reason as string
-        const encoded = (m.track as { encoded?: string } | undefined)?.encoded
-        const ended = [track, ...p.history.toReversed()].find((t) => t && t.encoded === encoded) ?? track
-        if (ended) this.emit("trackEnd", p, { track: view(ended), reason })
-        if ((reason === "finished" || reason === "loadFailed") && track && track.encoded === encoded)
+        if (track) this.emit("trackEnd", p, { track: view(track), reason })
+        if (live && (reason === "finished" || reason === "loadFailed"))
           this.next(p, reason === "loadFailed" ? "fail" : "finish").catch((e) => this.client?.report(e))
         break
       }
@@ -258,7 +263,7 @@ export class Lavalink {
         const ex = m.exception as { message?: string } | undefined
         const error = m.type === "TrackStuckEvent" ? "The track got stuck" : (ex?.message ?? "The track failed")
         if (track) this.emit("trackError", p, { track: view(track), error })
-        if (m.type === "TrackStuckEvent") this.next(p, "fail").catch((e) => this.client?.report(e))
+        if (m.type === "TrackStuckEvent" && live) this.next(p, "fail").catch((e) => this.client?.report(e))
         break
       }
     }
@@ -292,6 +297,7 @@ export class Lavalink {
     if (!p) return
     if (own) {
       if (d.channel_id === null) {
+        if (!p.voiceChannel) return
         this.destroy(p.guild).catch((e) => this.client?.report(e))
         this.emit("playerDisconnect", p, {})
         return
@@ -316,7 +322,7 @@ export class Lavalink {
       },
       (e) => {
         if (!p.joining) return this.client?.report(e)
-        p.joining.reject(asError(e))
+        p.joining.reject(e)
       },
     )
   }
@@ -331,7 +337,7 @@ export class Lavalink {
         signal: AbortSignal.timeout(15_000),
       })
     } catch (e) {
-      throw new DefeatError(`Lavalink is unreachable: ${asError(e).message}`)
+      throw new DefeatError(`Lavalink is unreachable: ${(e as Error).message}`)
     }
     if (res.status === 204) return undefined as T
     const json = (await res.json().catch(() => null)) as { message?: string } | null
@@ -344,16 +350,18 @@ export class Lavalink {
     return this.rest("PATCH", `/v4/sessions/${this.sessionId}/players/${p.guild}`, body)
   }
 
-  private async restore(p: Player): Promise<unknown> {
+  private async restore(p: Player): Promise<void> {
     const voice = voiceOf(p)
     if (!voice) return
-    return this.update(p, {
+    const position = p.position
+    await this.update(p, {
       voice,
       volume: p.volume,
       paused: p.paused,
       filters: this.filters(p),
-      ...(p.current ? { track: { encoded: p.current.encoded }, position: this.position(p) } : {}),
+      ...(p.current ? { track: { encoded: p.current.encoded }, position } : {}),
     })
+    at(p, position)
   }
 
   busy(guild: string): boolean {
@@ -364,6 +372,7 @@ export class Lavalink {
     const max = this.options.requestsPerMinute
     if (!max) return
     const now = Date.now()
+    for (const [k, times] of this.requests) if (now - (times.at(-1) ?? 0) >= 60_000) this.requests.delete(k)
     const recent = (this.requests.get(key) ?? []).filter((t) => now - t < 60_000)
     this.requests.set(key, recent)
     if (recent.length >= max) {
@@ -455,8 +464,7 @@ export class Lavalink {
     if (prev && p.loop === "track" && how === "finish") return this.start(p, prev)
     const dropped = p.queue.splice(0, passed)
     if (prev) {
-      p.history.push(prev)
-      if (p.history.length > HISTORY) p.history.shift()
+      p.history = [...p.history, prev].slice(-HISTORY)
       if (p.loop === "queue" && how !== "fail") p.queue.push(prev, ...dropped)
     }
     const next = p.queue.shift()
@@ -499,14 +507,14 @@ export class Lavalink {
     return p.current.info.isStream ? at : Math.min(at, p.current.info.length)
   }
 
-  filters(p: Player): Record<string, unknown> {
-    const out: Record<string, unknown> = {}
-    for (const name of p.presets) Object.assign(out, FILTER_PRESETS[name])
-    return Object.assign(out, p.custom)
+  filters(p: Pick<Player, "presets" | "custom">): Record<string, unknown> {
+    return Object.assign({}, ...[...p.presets].map((name) => FILTER_PRESETS[name]), p.custom)
   }
 
-  applyFilters(p: Player): Promise<unknown> {
-    return this.update(p, { filters: this.filters(p) })
+  async applyFilters(p: Player, next: Pick<Player, "presets" | "custom"> = p): Promise<void> {
+    await this.update(p, { filters: this.filters(next) })
+    p.presets = next.presets
+    p.custom = next.custom
   }
 }
 
@@ -587,6 +595,7 @@ const functions = (music: Lavalink) => {
         const p = playing(ctx, "$skipTrack")
         const n = amount ?? 1
         if (!Number.isInteger(n) || n < 1) throw new DefeatError(`$skipTrack: amount must be 1 or more, got ${n}`)
+        music.limit(p.guild, "$skipTrack")
         await music.next(p, "skip", n - 1)
       },
     }),
@@ -595,15 +604,19 @@ const functions = (music: Lavalink) => {
       args: [arg.number()],
       run: async (ctx, position) => {
         const p = playing(ctx, "$skipTo")
-        await music.next(p, "skip", slot(p, position, "$skipTo"))
+        const passed = slot(p, position, "$skipTo")
+        music.limit(p.guild, "$skipTo")
+        await music.next(p, "skip", passed)
       },
     }),
     defineFunction({
       name: "$playPrevious",
       run: async (ctx) => {
         const p = player(ctx, "$playPrevious")
-        const prev = p.history.pop()
+        const prev = p.history.at(-1)
         if (!prev) throw new DefeatError("$playPrevious: no track has played yet")
+        music.limit(p.guild, "$playPrevious")
+        p.history.pop()
         if (p.loop === "queue") {
           const i = p.queue.lastIndexOf(prev)
           if (i >= 0) p.queue.splice(i, 1)
@@ -659,6 +672,7 @@ const functions = (music: Lavalink) => {
       run: async (ctx, ms) => {
         const p = playing(ctx, "$seekTrack")
         if (!p.current.info.isSeekable) throw new DefeatError("$seekTrack: this track cannot be seeked")
+        music.limit(p.guild, "$seekTrack")
         const position = Math.max(0, Math.min(Math.round(ms), p.current.info.length))
         await music.update(p, { position })
         at(p, position)
@@ -779,8 +793,9 @@ const functions = (music: Lavalink) => {
       args: [arg.enum(PRESET_NAMES).rest()],
       run: async (ctx, names) => {
         const p = player(ctx, "$toggleFilters")
-        for (const n of names as Preset[]) if (!p.presets.delete(n)) p.presets.add(n)
-        await music.applyFilters(p)
+        const presets = new Set(p.presets)
+        for (const n of names as Preset[]) if (!presets.delete(n)) presets.add(n)
+        await music.applyFilters(p, { presets, custom: p.custom })
       },
     }),
     defineFunction({
@@ -788,24 +803,22 @@ const functions = (music: Lavalink) => {
       args: [arg.enum(FILTER_KEYS), arg.string().optional()],
       run: async (ctx, key, json) => {
         const p = player(ctx, "$setFilter")
-        if (json === undefined || json === "") delete p.custom[key]
+        const custom = { ...p.custom }
+        if (json === undefined || json === "") delete custom[key]
         else {
           try {
-            p.custom[key] = JSON.parse(json)
+            custom[key] = JSON.parse(json)
           } catch {
             throw new DefeatError(`$setFilter: ${key} needs JSON, such as {"speed":1.2}`)
           }
         }
-        await music.applyFilters(p)
+        await music.applyFilters(p, { presets: p.presets, custom })
       },
     }),
     defineFunction({
       name: "$clearFilters",
       run: async (ctx) => {
-        const p = player(ctx, "$clearFilters")
-        p.presets.clear()
-        p.custom = {}
-        await music.applyFilters(p)
+        await music.applyFilters(player(ctx, "$clearFilters"), { presets: new Set(), custom: {} })
       },
     }),
     defineFunction({

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- `$skipTrack`, `$skipTo`, `$playPrevious` and `$seekTrack` count toward `requestsPerMinute`, like `$playTrack` and `$searchTrack`: each makes Lavalink fetch audio again, so skipping through a long playlist in a loop got around the limit.
+- `trackEnd` and `trackError` carry the track Lavalink reports. After `$playPrevious`, `trackEnd` gave the track now playing instead of the replaced one, and `$stopTrack` ran no `trackEnd`.
+- A late `TrackStuckEvent` for a track that was already skipped no longer skips the track playing now.
+- `$setFilter`, `$toggleFilters` and `$clearFilters` change the filters only after Lavalink accepted them. A filter Lavalink refused was kept and made every later filter change, and the player restore after a reconnect, fail.
+- A player Lavalink lost is restored at the last position Lavalink reported, instead of the time since then added to it, which after a long outage started the track at its end.
+- A voice disconnect that Discord reports after `$leaveMusic` no longer destroys the player of a `$playTrack` that started right after it.
+- The `requestsPerMinute` counter forgets guilds and users idle for a minute instead of keeping every one forever.
+
 ## 1.2.0
 
 - New `requestsPerMinute` option (30 by default): `$playTrack` and `$searchTrack` error when a guild loads more than that from Lavalink in a rolling minute, so one guild cannot flood a shared Lavalink server. `0` turns it off.

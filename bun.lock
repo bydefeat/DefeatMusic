@@ -11,7 +11,7 @@
         "typescript": "^7.0.2",
       },
       "peerDependencies": {
-        "@bydefeat/defeatscript": "^1.2.0",
+        "@bydefeat/defeatscript": "^1.3.0",
       },
     },
   },

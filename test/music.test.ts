@@ -447,6 +447,16 @@ describe("$playTrack", () => {
     expect(t.current()).toBe("c")
   })
 
+  test("$joinVC and $leaveVC are refused while a player owns the voice connection", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]")
+    await expect(t.exec("$joinVC[v2]")).rejects.toThrow("through @bydefeat/defeat.music")
+    await expect(t.exec("$leaveVC")).rejects.toThrow("through @bydefeat/defeat.music")
+    await t.exec("$leaveMusic")
+    t.ext.lavalink.close()
+    expect(t.client.voiceGuards.size).toBe(0)
+  })
+
   test("$searchTrack lists results", async () => {
     const t = await setup()
     expect(JSON.parse(await t.exec("$searchTrack[q;2]")).map((x: { title: string }) => x.title)).toEqual(["q", "q-b"])
@@ -766,5 +776,101 @@ describe("filters", () => {
     await t.exec("$setFilter[volume;0.5]$clearFilters")
     expect(t.lastBody()).toEqual({ filters: {} })
     expect(await t.exec("$getFilters")).toBe("[]")
+  })
+})
+
+describe("edge cases", () => {
+  test("trackEnd after $playPrevious reports the replaced track", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$skipTrack$playPrevious")
+    t.end("b", "replaced")
+    await until(() => t.typed("trackEnd").length === 1)
+    expect(t.typed("trackEnd")[0]?.event).toMatchObject({ track: { title: "b" }, reason: "replaced" })
+  })
+
+  test("$stopTrack runs trackEnd with the track Lavalink stopped", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$stopTrack")
+    t.end("a", "stopped")
+    await until(() => t.typed("trackEnd").length === 1)
+    expect(t.typed("trackEnd")[0]?.event).toMatchObject({ track: { title: "a", requester: null }, reason: "stopped" })
+  })
+
+  test("a late stuck event for an old track does not skip the playing one", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$playTrack[v1;c]$skipTrack")
+    t.push({ op: "event", type: "TrackStuckEvent", track: track("a"), thresholdMs: 1000 })
+    await until(() => t.typed("trackError").length === 1)
+    expect(t.typed("trackError")[0]?.event).toMatchObject({ track: { title: "a" } })
+    expect(t.current()).toBe("b")
+    expect(t.titles()).toEqual(["c"])
+  })
+
+  test("filters Lavalink refused are not kept", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]")
+    t.setFailPlayers(true)
+    await expect(t.exec('$setFilter[timescale;{"speed":-1}]')).rejects.toThrow("player broke")
+    await expect(t.exec("$toggleFilters[8d]")).rejects.toThrow("player broke")
+    t.setFailPlayers(false)
+    expect(await t.exec("$getFilters")).toBe("[]")
+    await t.exec("$toggleFilters[nightcore]")
+    expect(t.lastBody()).toEqual({ filters: { timescale: { speed: 1.25, pitch: 1.25, rate: 1 } } })
+  })
+
+  test("a restore after a long outage resumes at the last known position", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;song]")
+    Object.assign(t.p() ?? {}, { position: 30_000, positionAt: Date.now() - 600_000 })
+    t.sockets[0]?.close()
+    await until(() => t.requests.some((r) => r.path === "/v4/sessions/s2/players/g1"), 4000)
+    expect(t.requests.find((r) => r.path === "/v4/sessions/s2/players/g1")?.body?.position).toBe(30_000)
+    const now = Number(await t.exec("$playerPosition"))
+    expect(now).toBeGreaterThanOrEqual(30_000)
+    expect(now).toBeLessThan(40_000)
+  })
+
+  test("the rate limit forgets keys idle for a minute", async () => {
+    const t = await setup()
+    const requests = (t.ext.lavalink as unknown as { requests: Map<string, number[]> }).requests
+    t.ext.lavalink.limit("u1", "$searchTrack")
+    t.ext.lavalink.limit("u2", "$searchTrack")
+    const spy = spyOn(Date, "now").mockReturnValue(Date.now() + 60_001)
+    try {
+      t.ext.lavalink.limit("u3", "$searchTrack")
+    } finally {
+      spy.mockRestore()
+    }
+    expect([...requests.keys()]).toEqual(["u3"])
+  })
+
+  test("skips, $playPrevious and seeks count toward the rate limit", async () => {
+    const t = await setup({ music: { requestsPerMinute: 4 } })
+    await t.exec(`$playTrack[v1;${t.base}/playlist]$skipTrack$skipTo[1]$playPrevious`)
+    for (const code of ["$skipTrack", "$skipTo[1]", "$playPrevious", "$seekTrack[1000]"])
+      await expect(t.exec(code)).rejects.toThrow("this server made 4 music requests")
+    expect(t.current()).toBe("p2")
+    await t.exec("$pauseTrack$setVolume[50]$stopTrack")
+  })
+
+  test("a voice leave that arrives after a new join does not destroy the new player", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]")
+    const send = t.client.gatewaySend
+    let left: string | undefined
+    t.client.gatewaySend = (op, d) => {
+      const v = d as { guild_id: string; channel_id: string | null }
+      const guild = left
+      if (guild)
+        setTimeout(() =>
+          t.dispatch("VOICE_STATE_UPDATE", { guild_id: guild, channel_id: null, user_id: BOT.id, session_id: "vs1" }),
+        )
+      left = v.channel_id ? undefined : v.guild_id
+      send.call(t.client, op, d)
+    }
+    await t.exec("$leaveMusic$playTrack[v1;b]")
+    await Bun.sleep(20)
+    expect(t.current()).toBe("b")
+    expect(t.typed("playerDisconnect")).toEqual([])
   })
 })
