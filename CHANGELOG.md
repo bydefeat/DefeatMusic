@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- New `requestsPerMinute` option (30 by default): `$playTrack` and `$searchTrack` error when a guild loads more than that from Lavalink in a rolling minute, so one guild cannot flood a shared Lavalink server. `0` turns it off.
+- `$playTrack` errors when the bot is already in a voice channel of the guild that the extension did not join, such as with DefeatScript's `$joinVC`, instead of taking over that connection and breaking both. Use `$leaveVC` first.
+- When joining fails after the bot entered the voice channel, `$playTrack` leaves it again instead of staying there without a player.
+
 ## 1.1.0
 
 - Security: the `source` argument of `$playTrack` and `$searchTrack` must be a search source (letters ending in `search`, or the `search` option). `http`, `https`, `local` and anything with `:` or `/` are refused, so they can no longer get around the network policy.

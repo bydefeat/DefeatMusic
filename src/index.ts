@@ -19,6 +19,7 @@ export interface MusicOptions {
   search?: string
   resumeTimeout?: number
   maxQueue?: number
+  requestsPerMinute?: number
 }
 
 interface LavalinkTrack {
@@ -126,6 +127,8 @@ const voiceOf = (p: Player) => {
 
 export class Lavalink {
   readonly players = new Map<string, Player>()
+  private readonly inVoice = new Set<string>()
+  private readonly requests = new Map<string, number[]>()
   sessionId?: string
   private client?: DefeatClient
   private ws?: WebSocket
@@ -137,7 +140,7 @@ export class Lavalink {
   private readonly options: Required<MusicOptions>
 
   constructor(options: MusicOptions) {
-    this.options = { search: "ytsearch", resumeTimeout: 60_000, maxQueue: 1000, ...options }
+    this.options = { search: "ytsearch", resumeTimeout: 60_000, maxQueue: 1000, requestsPerMinute: 30, ...options }
     this.base = options.url.replace(/\/+$/, "")
   }
 
@@ -275,12 +278,19 @@ export class Lavalink {
       return
     }
     if (event === "GUILD_DELETE") {
-      if (!d.unavailable) this.destroy(d.id as string).catch((e) => this.client?.report(e))
+      if (d.unavailable) return
+      this.inVoice.delete(d.id as string)
+      this.destroy(d.id as string).catch((e) => this.client?.report(e))
       return
+    }
+    const own = event === "VOICE_STATE_UPDATE" && d.user_id === this.userId
+    if (own) {
+      if (d.channel_id) this.inVoice.add(d.guild_id as string)
+      else this.inVoice.delete(d.guild_id as string)
     }
     const p = this.players.get(d.guild_id as string)
     if (!p) return
-    if (event === "VOICE_STATE_UPDATE" && d.user_id === this.userId) {
+    if (own) {
       if (d.channel_id === null) {
         this.destroy(p.guild).catch((e) => this.client?.report(e))
         this.emit("playerDisconnect", p, {})
@@ -344,6 +354,23 @@ export class Lavalink {
       filters: this.filters(p),
       ...(p.current ? { track: { encoded: p.current.encoded }, position: this.position(p) } : {}),
     })
+  }
+
+  busy(guild: string): boolean {
+    return this.inVoice.has(guild) && !this.players.has(guild)
+  }
+
+  limit(key: string, fn: string): void {
+    const max = this.options.requestsPerMinute
+    if (!max) return
+    const now = Date.now()
+    const recent = (this.requests.get(key) ?? []).filter((t) => now - t < 60_000)
+    this.requests.set(key, recent)
+    if (recent.length >= max) {
+      const wait = Math.ceil((60_000 - (now - (recent[0] ?? now))) / 1000)
+      throw new DefeatError(`${fn}: this server made ${max} music requests in the last minute, try again in ${wait}s`)
+    }
+    recent.push(now)
   }
 
   player(guild: string): Player {
@@ -461,6 +488,7 @@ export class Lavalink {
 
   async leave(guild: string): Promise<void> {
     if (!this.players.has(guild)) return
+    this.inVoice.delete(guild)
     this.client?.gatewaySend(4, { guild_id: guild, channel_id: null, self_mute: false, self_deaf: false })
     return this.destroy(guild)
   }
@@ -508,6 +536,7 @@ const functions = (music: Lavalink) => {
   const resolve = async (ctx: Ctx, fn: string, query: string, engine?: string) => {
     if (/^https?:\/\//i.test(query)) await checkUrl(query, ctx.env.net)
     else if (!query.trim()) throw new DefeatError(`${fn} needs something to search for`)
+    music.limit(optional(() => contextGuild(ctx, fn)) ?? optional(() => contextUser(ctx, fn)) ?? "", fn)
     return music.load(query, engine)
   }
 
@@ -516,14 +545,24 @@ const functions = (music: Lavalink) => {
       name: "$playTrack",
       args: [arg.string(), arg.string(), arg.string().optional()],
       run: async (ctx, channel, query, engine) => {
+        const guild = contextGuild(ctx, "$playTrack")
+        const busy = () => {
+          if (music.busy(guild))
+            throw new DefeatError(
+              "$playTrack: the bot is already in a voice channel in this server outside the music extension (such as with $joinVC), use $leaveVC first",
+            )
+        }
+        busy()
         const { tracks, playlist } = await resolve(ctx, "$playTrack", query, engine)
         if (!tracks.length) throw new DefeatError(`Nothing found for "${query}"`)
-        const p = music.player(contextGuild(ctx, "$playTrack"))
+        busy()
+        const p = music.player(guild)
         p.textChannel = optional(() => contextChannel(ctx, "$playTrack")) ?? p.textChannel
         try {
           await music.join(p, channel)
         } catch (e) {
-          if (!p.joining && !p.current && !p.queue.length) await music.destroy(p.guild)
+          if (!p.joining && !p.current && !p.queue.length)
+            await (p.voiceChannel ? music.leave(p.guild) : music.destroy(p.guild))
           throw e
         }
         const requester = optional(() => contextUser(ctx, "$playTrack")) ?? null

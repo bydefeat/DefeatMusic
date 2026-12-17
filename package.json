@@ -1,6 +1,6 @@
 {
   "name": "@bydefeat/defeat.music",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Official music extension for DefeatScript: Lavalink v4 playback, queues and filters, with no dependencies.",
   "type": "module",
   "license": "LGPL-3.0-or-later",

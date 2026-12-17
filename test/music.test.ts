@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
 import { defeatMusic, type MusicOptions } from "@/index"
 
@@ -391,6 +391,60 @@ describe("$playTrack", () => {
     await expect(t.exec("$playTrack[v1; ]")).rejects.toThrow("needs something to search for")
     expect(t.gateway).toEqual([])
     expect(t.p()).toBeUndefined()
+  })
+
+  test("limits Lavalink loads per server per minute", async () => {
+    const t = await setup({ music: { requestsPerMinute: 2 } })
+    await t.exec("$searchTrack[a]$playTrack[v1;b]")
+    const n = t.requests.length
+    await expect(t.exec("$searchTrack[c]")).rejects.toThrow(
+      "$searchTrack: this server made 2 music requests in the last minute, try again in 60s",
+    )
+    await expect(t.exec("$playTrack[v1;c]")).rejects.toThrow("$playTrack: this server made 2 music requests")
+    expect(t.requests.length).toBe(n)
+    expect(t.titles()).toEqual([])
+    const now = Date.now()
+    const spy = spyOn(Date, "now").mockReturnValue(now + 60_001)
+    try {
+      await t.exec("$searchTrack[c]")
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("requestsPerMinute 0 turns the limit off", async () => {
+    const t = await setup({ music: { requestsPerMinute: 0 } })
+    for (let i = 0; i < 35; i++) await t.exec("$searchTrack[a]")
+  })
+
+  test("refuses to play while the bot is in voice outside the extension", async () => {
+    const t = await setup()
+    t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: "v9", user_id: BOT.id, session_id: "core" })
+    await expect(t.exec("$playTrack[v1;a]")).rejects.toThrow(
+      "outside the music extension (such as with $joinVC), use $leaveVC first",
+    )
+    expect(t.gateway).toEqual([])
+    expect(t.p()).toBeUndefined()
+    expect(t.requests.some((r) => r.path === "/v4/loadtracks")).toBe(false)
+    t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: null, user_id: BOT.id, session_id: "core" })
+    await t.exec("$playTrack[v1;a]")
+    expect(t.current()).toBe("a")
+  })
+
+  test("a failed join leaves the voice channel it entered", async () => {
+    const t = await setup()
+    t.setFailPlayers(true)
+    await expect(t.exec("$playTrack[v1;a]")).rejects.toThrow("player broke")
+    expect(t.gateway.at(-1)?.d.channel_id).toBeNull()
+    t.setFailPlayers(false)
+    await t.exec("$playTrack[v1;a]")
+    expect(t.current()).toBe("a")
+  })
+
+  test("its own voice channel and $leaveMusic do not count as outside voice", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]$playTrack[v1;b]$leaveMusic$playTrack[v1;c]")
+    expect(t.current()).toBe("c")
   })
 
   test("$searchTrack lists results", async () => {
