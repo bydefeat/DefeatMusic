@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Lyrics: `$lyrics[query?]` (plain text), `$trackLyrics[query?]` (with `synced` and timed `lines`) and `$lyricsLine[position?]` (the synced line at a time of the playing track). They need the LavaLyrics plugin on the Lavalink server and error with `Lyrics need the LavaLyrics plugin` without it. The playing track's lyrics are fetched once; each fetch counts toward `requestsPerMinute`.
+- Autoplay: `$setAutoplay[on|off]` and `$autoplay`. When the queue runs out, a related track that is not in the history or the queue plays instead of `queueEnd`: the YouTube mix of the last track, Spotify recommendations through LavaSrc, otherwise a search for its artist.
+- 24/7 and idle leave: new `idleTimeout` option (`0`, never, by default), `$setIdleTimeout[duration]` and `$idleTimeout` per server, `$set247[on|off]` and `$is247`. The bot leaves when the queue has been over, or the voice channel has had no listeners but bots, for that long, after the new `idleLeave` event with `reason` `queueEnd` or `empty`.
+
 ## 1.3.0
 
 - `$skipTrack`, `$skipTo`, `$playPrevious` and `$seekTrack` count toward `requestsPerMinute`, like `$playTrack` and `$searchTrack`: each makes Lavalink fetch audio again, so skipping through a long playlist in a loop got around the limit.

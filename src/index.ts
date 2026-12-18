@@ -10,6 +10,7 @@ import {
   defineExtension,
   defineFunction,
   type Extension,
+  parseDuration,
   type Value,
 } from "@bydefeat/defeatscript"
 
@@ -20,6 +21,7 @@ export interface MusicOptions {
   resumeTimeout?: number
   maxQueue?: number
   requestsPerMinute?: number
+  idleTimeout?: number
 }
 
 interface LavalinkTrack {
@@ -42,6 +44,19 @@ interface Track extends LavalinkTrack {
   requester: string | null
 }
 
+interface Lyrics {
+  sourceName: string
+  provider: string
+  text: string | null
+  lines: { timestamp: number; duration: number | null; line: string }[] | null
+}
+
+interface GuildSettings {
+  autoplay: boolean
+  stay: boolean
+  idleTimeout?: number
+}
+
 export const LOOP_MODES = ["none", "track", "queue"] as const
 type LoopMode = (typeof LOOP_MODES)[number]
 
@@ -62,6 +77,8 @@ interface Player {
   position: number
   positionAt: number
   ping: number
+  idle?: { reason: string; timer: ReturnType<typeof setTimeout> }
+  lyrics?: { encoded: string; data: Lyrics | null }
 }
 
 const HISTORY = 50
@@ -107,7 +124,9 @@ export const TRACK_PROPERTIES = [
   "requester",
 ] as const
 
-export const MUSIC_EVENTS = ["trackStart", "trackEnd", "trackError", "queueEnd", "playerDisconnect"]
+export const MUSIC_EVENTS = ["trackStart", "trackEnd", "trackError", "queueEnd", "playerDisconnect", "idleLeave"]
+
+const SWITCH = ["on", "off"] as const
 
 const view = (t: Track): Record<string, Value> => ({ ...t.info, requester: t.requester })
 
@@ -125,6 +144,7 @@ const voiceOf = (p: Player) => {
 
 export class Lavalink {
   readonly players = new Map<string, Player>()
+  readonly settings = new Map<string, GuildSettings>()
   private readonly inVoice = new Set<string>()
   private readonly requests = new Map<string, number[]>()
   sessionId?: string
@@ -138,7 +158,14 @@ export class Lavalink {
   private readonly options: Required<MusicOptions>
 
   constructor(options: MusicOptions) {
-    this.options = { search: "ytsearch", resumeTimeout: 60_000, maxQueue: 1000, requestsPerMinute: 30, ...options }
+    this.options = {
+      search: "ytsearch",
+      resumeTimeout: 60_000,
+      maxQueue: 1000,
+      requestsPerMinute: 30,
+      idleTimeout: 0,
+      ...options,
+    }
     this.base = options.url.replace(/\/+$/, "")
   }
 
@@ -165,6 +192,7 @@ export class Lavalink {
     this.closed = true
     this.client?.voiceGuards.delete(this.guard)
     clearTimeout(this.timer)
+    for (const p of this.players.values()) this.idle(p, true)
     const ws = this.ws
     this.ws = undefined
     ws?.close()
@@ -305,7 +333,9 @@ export class Lavalink {
       p.voiceChannel = d.channel_id as string
       p.voice.sessionId = d.session_id as string
       this.sendVoice(p)
-    } else if (event === "VOICE_SERVER_UPDATE") {
+      this.idle(p)
+    } else if (event === "VOICE_STATE_UPDATE") this.idle(p)
+    else if (event === "VOICE_SERVER_UPDATE") {
       if (!d.endpoint) return
       p.voice.token = d.token as string
       p.voice.endpoint = d.endpoint as string
@@ -429,7 +459,13 @@ export class Lavalink {
     if (engine && engine !== this.options.search && !/^[a-z]+search$/.test(engine))
       throw new DefeatError(`"${engine}" is not a search source, use one such as ytsearch or scsearch`)
     const url = /^https?:\/\//i.test(query)
-    const identifier = url ? query : `${engine || this.options.search}:${query}`
+    return this.loadIdentifier(url ? query : `${engine || this.options.search}:${query}`, query)
+  }
+
+  private async loadIdentifier(
+    identifier: string,
+    query: string,
+  ): Promise<{ tracks: LavalinkTrack[]; playlist?: string }> {
     const r = await this.rest<{ loadType: string; data: unknown }>(
       "GET",
       `/v4/loadtracks?identifier=${encodeURIComponent(identifier)}`,
@@ -467,29 +503,110 @@ export class Lavalink {
       p.history = [...p.history, prev].slice(-HISTORY)
       if (p.loop === "queue" && how !== "fail") p.queue.push(prev, ...dropped)
     }
-    const next = p.queue.shift()
+    const next =
+      p.queue.shift() ?? (prev && this.settings.get(p.guild)?.autoplay ? await this.related(p, prev) : undefined)
     if (next) return this.start(p, next)
     p.current = undefined
     if (how !== "finish") await this.update(p, { track: { encoded: null } })
     if (prev) this.emit("queueEnd", p, {})
+    this.idle(p)
+  }
+
+  async related(p: Player, prev: Track): Promise<Track | undefined> {
+    const { identifier, sourceName, author } = prev.info
+    const seen = new Set([...p.history, ...p.queue, prev].map((t) => t.info.identifier))
+    const id =
+      sourceName === "youtube"
+        ? `https://www.youtube.com/watch?v=${identifier}&list=RD${identifier}`
+        : sourceName === "spotify"
+          ? `sprec:seed_tracks=${identifier}`
+          : `${this.options.search}:${author}`
+    try {
+      const { tracks } = await this.loadIdentifier(id, id)
+      const t = tracks.find((t) => !seen.has(t.info.identifier))
+      return t && { encoded: t.encoded, info: t.info, requester: null }
+    } catch (e) {
+      this.client?.report(e)
+      return undefined
+    }
   }
 
   async start(p: Player, track: Track): Promise<void> {
     p.current = track
     at(p, 0)
+    this.idle(p)
     await this.update(p, { track: { encoded: track.encoded }, paused: p.paused })
   }
 
   async stop(p: Player): Promise<void> {
     p.queue = []
     p.current = undefined
+    this.idle(p)
     await this.update(p, { track: { encoded: null } })
+  }
+
+  idle(p: Player, off = false): void {
+    const ms = this.idleTimeout(p.guild)
+    const reason =
+      off || this.settings.get(p.guild)?.stay || !ms || this.players.get(p.guild) !== p
+        ? undefined
+        : !p.current && !p.queue.length
+          ? "queueEnd"
+          : this.empty(p)
+            ? "empty"
+            : undefined
+    if (p.idle?.reason === reason) return
+    clearTimeout(p.idle?.timer)
+    p.idle = reason
+      ? {
+          reason,
+          timer: setTimeout(() => {
+            if (this.players.get(p.guild) !== p) return
+            this.emit("idleLeave", p, { reason })
+            this.leave(p.guild).catch((e) => this.client?.report(e))
+          }, ms),
+        }
+      : undefined
+  }
+
+  idleTimeout(guild: string): number {
+    return this.settings.get(guild)?.idleTimeout ?? this.options.idleTimeout
+  }
+
+  private empty(p: Player): boolean {
+    const guild = this.client?.cache.guilds.get(p.guild) as
+      | { voice_states?: { channel_id: string | null; user_id: string; member?: { user?: { bot?: boolean } } }[] }
+      | undefined
+    if (!guild?.voice_states || !p.voiceChannel) return false
+    return !guild.voice_states.some(
+      (v) => v.channel_id === p.voiceChannel && v.user_id !== this.userId && !v.member?.user?.bot,
+    )
+  }
+
+  async lyrics(track: LavalinkTrack): Promise<Lyrics | null> {
+    try {
+      return (
+        (await this.rest<Lyrics | undefined>(
+          "GET",
+          `/v4/lyrics?track=${encodeURIComponent(track.encoded)}&skipTrackSource=false`,
+        )) ?? null
+      )
+    } catch (e) {
+      const info = await this.rest<{ plugins?: { name: string }[] }>("GET", "/v4/info").catch(() => undefined)
+      if (info && !info.plugins?.some((x) => /lyrics/i.test(x.name)))
+        throw new DefeatError(
+          "Lyrics need the LavaLyrics plugin (com.github.topi314.lavalyrics:lavalyrics-plugin) on the Lavalink server",
+        )
+      if (/not found/i.test((e as Error).message)) return null
+      throw e
+    }
   }
 
   async destroy(guild: string): Promise<void> {
     const p = this.players.get(guild)
     if (!p) return
     this.players.delete(guild)
+    this.idle(p, true)
     p.joining?.reject(new DefeatError("The player was destroyed"))
     if (this.sessionId) await this.rest("DELETE", `/v4/sessions/${this.sessionId}/players/${guild}`).catch(() => {})
   }
@@ -546,6 +663,27 @@ const functions = (music: Lavalink) => {
     else if (!query.trim()) throw new DefeatError(`${fn} needs something to search for`)
     music.limit(optional(() => contextGuild(ctx, fn)) ?? optional(() => contextUser(ctx, fn)) ?? "", fn)
     return music.load(query, engine)
+  }
+  const lyrics = async (ctx: Ctx, fn: string, query?: string) => {
+    if (query) {
+      const [t] = (await resolve(ctx, fn, query)).tracks
+      if (!t) throw new DefeatError(`Nothing found for "${query}"`)
+      return music.lyrics(t)
+    }
+    const p = playing(ctx, fn)
+    const { encoded } = p.current
+    if (p.lyrics?.encoded === encoded) return p.lyrics.data
+    music.limit(p.guild, fn)
+    const data = await music.lyrics(p.current)
+    p.lyrics = { encoded, data }
+    return data
+  }
+  const text = (l: Lyrics) => l.text ?? l.lines?.map((x) => x.line).join("\n") ?? ""
+  const setting = (ctx: Ctx, fn: string, change: Partial<GuildSettings>) => {
+    const guild = contextGuild(ctx, fn)
+    music.settings.set(guild, { autoplay: false, stay: false, ...music.settings.get(guild), ...change })
+    const p = music.players.get(guild)
+    if (p) music.idle(p)
   }
 
   return [
@@ -836,6 +974,65 @@ const functions = (music: Lavalink) => {
       run: (ctx) => music.players.get(contextGuild(ctx, "$musicPing"))?.ping ?? -1,
     }),
     defineFunction({ name: "$musicConnected", run: () => music.connected }),
+    defineFunction({
+      name: "$lyrics",
+      args: [arg.string().optional()],
+      run: async (ctx, query) => {
+        const l = await lyrics(ctx, "$lyrics", query)
+        return l ? text(l) : null
+      },
+    }),
+    defineFunction({
+      name: "$trackLyrics",
+      args: [arg.string().optional()],
+      run: async (ctx, query) => {
+        const l = await lyrics(ctx, "$trackLyrics", query)
+        if (!l) return null
+        const lines = (l.lines ?? []).map(({ timestamp, duration, line }) => ({ timestamp, duration, line }))
+        return { sourceName: l.sourceName, provider: l.provider, text: text(l), synced: lines.length > 0, lines }
+      },
+    }),
+    defineFunction({
+      name: "$lyricsLine",
+      args: [arg.number().optional()],
+      run: async (ctx, position) => {
+        const l = await lyrics(ctx, "$lyricsLine")
+        const p = playing(ctx, "$lyricsLine")
+        const ms = position ?? music.position(p)
+        return l?.lines?.findLast((x) => x.timestamp <= ms)?.line ?? null
+      },
+    }),
+    defineFunction({
+      name: "$setAutoplay",
+      args: [arg.enum(SWITCH)],
+      run: (ctx, on) => setting(ctx, "$setAutoplay", { autoplay: on === "on" }),
+    }),
+    defineFunction({
+      name: "$autoplay",
+      run: (ctx) => music.settings.get(contextGuild(ctx, "$autoplay"))?.autoplay ?? false,
+    }),
+    defineFunction({
+      name: "$set247",
+      args: [arg.enum(SWITCH)],
+      run: (ctx, on) => setting(ctx, "$set247", { stay: on === "on" }),
+    }),
+    defineFunction({
+      name: "$is247",
+      run: (ctx) => music.settings.get(contextGuild(ctx, "$is247"))?.stay ?? false,
+    }),
+    defineFunction({
+      name: "$setIdleTimeout",
+      args: [arg.string()],
+      run: (ctx, duration) => {
+        const ms = parseDuration(duration)
+        if (ms > 2_147_483_647) throw new DefeatError(`$setIdleTimeout: "${duration}" is longer than about 24.8 days`)
+        setting(ctx, "$setIdleTimeout", { idleTimeout: Math.round(ms) })
+      },
+    }),
+    defineFunction({
+      name: "$idleTimeout",
+      run: (ctx) => music.idleTimeout(contextGuild(ctx, "$idleTimeout")),
+    }),
   ]
 }
 

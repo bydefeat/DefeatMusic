@@ -23,7 +23,8 @@
 - Plays from a [Lavalink](https://lavalink.dev) v4 server: YouTube, SoundCloud, Bandcamp, Twitch, HTTP streams and whatever its plugins add. The bot only sends voice credentials and commands; Lavalink does the audio.
 - A queue per guild: skip, skip to, previous, move, remove, shuffle, loop a track or the whole queue, and a history of the last 50 tracks.
 - Pause, seek, volume, and filter presets (`nightcore`, `vaporwave`, `bassboost`, `8d`, `karaoke`, `tremolo`, `vibrato`, `lowpass`) next to every raw Lavalink filter.
-- `trackStart`, `trackEnd`, `trackError`, `queueEnd` and `playerDisconnect` events, which reply in the channel the music was started from.
+- Lyrics with synced lines (LavaLyrics plugin), autoplay of related tracks, 24/7 mode and leaving when idle.
+- `trackStart`, `trackEnd`, `trackError`, `queueEnd`, `playerDisconnect` and `idleLeave` events, which reply in the channel the music was started from.
 - Survives restarts of the connection: the session is resumed, and when Lavalink lost it the players are set up again at the same track, position, volume and filters.
 - No dependencies: the built-in `fetch` and `WebSocket`. Works on Bun and Node 22.13+.
 
@@ -107,6 +108,7 @@ Events are commands too:
 | `resumeTimeout` | `60000` | Milliseconds Lavalink keeps the players playing after the connection drops, waiting for the bot to resume. |
 | `maxQueue` | `1000` | Most tracks a guild's queue holds. A playlist is cut to fit, and `$playTrack` errors when the queue is full. |
 | `requestsPerMinute` | `30` | Most `$playTrack`, `$searchTrack`, `$skipTrack`, `$skipTo`, `$playPrevious` and `$seekTrack` calls a guild (a user outside a guild) makes in a rolling minute, so one guild cannot flood the shared Lavalink server. Over it they error, saying how many seconds to wait, without asking Lavalink. `0` turns it off. |
+| `idleTimeout` | `0` | Milliseconds the bot stays in voice after the queue ended or every listener (bots do not count) left, then it leaves and runs `idleLeave`. `0` never leaves. |
 
 `defeatMusic()` returns the extension with `lavalink`, the JavaScript side (`players`, `connected`, `load`, `rest`, ...). The connection opens when the bot logs in and reconnects with backoff (up to 30 seconds); each failed attempt is reported to the client's `onError`. If Lavalink refuses the password (401 or 403), it is reported and the extension stops reconnecting until the next `login()`. `client.destroy()` closes the connection and cancels the reconnect. A player is removed when the bot is removed from its guild.
 
@@ -156,6 +158,37 @@ A track is an object with `title`, `author`, `uri`, `identifier`, `length`, `isS
 | `$clearFilters` | |
 | `$getFilters` `$isFilterEnabled[preset]` | the presets turned on |
 
+### Lyrics, autoplay and 24/7
+
+| Function | |
+| --- | --- |
+| `$lyrics[query?]` | the lyrics of the playing track, or of the first result for `query`, as text; empty when none were found |
+| `$trackLyrics[query?]` | the same as an object with `sourceName`, `provider`, `text`, `synced` and `lines` (`timestamp`, `duration`, `line`) |
+| `$lyricsLine[position?]` | the synced line at `position`, the player's position by default |
+| `$setAutoplay[on\|off]` `$autoplay` | when the queue runs out, play a related track not played recently: the YouTube mix of the last track, Spotify recommendations (`sprec:`, LavaSrc), otherwise a search for its artist |
+| `$set247[on\|off]` `$is247` | never leave the voice channel for being idle |
+| `$setIdleTimeout[duration]` `$idleTimeout` | this server's idle timeout (`5m`, `30000`, `0` never), over the `idleTimeout` option |
+
+Lyrics need the [LavaLyrics](https://github.com/topi314/LavaLyrics) plugin and a lyrics source such as [LavaSrc](https://github.com/topi314/LavaSrc) on the Lavalink server; without LavaLyrics they error. In `application.yml`:
+
+```yaml
+lavalink:
+  plugins:
+    - dependency: "com.github.topi314.lavalyrics:lavalyrics-plugin:<version>"
+      repository: "https://maven.lavalink.dev/releases"
+    - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:<version>"
+      repository: "https://maven.lavalink.dev/releases"
+plugins:
+  lavalyrics:
+    sources:
+      - youtube
+  lavasrc:
+    lyrics-sources:
+      youtube: true
+```
+
+Autoplay, 24/7 and the idle timeout are kept per server while the bot runs, not across restarts.
+
 ### Connection
 
 | Function | |
@@ -174,6 +207,7 @@ Events are normal command types: put them in `commands` or your commands folder.
 | `trackError` | a track fails or gets stuck (a stuck track is skipped) | `track`, `error` |
 | `queueEnd` | the last track of the queue ended | |
 | `playerDisconnect` | the bot was disconnected from the voice channel; the player is removed | |
+| `idleLeave` | the bot leaves because it was idle for the idle timeout | `reason` (`queueEnd` or `empty`) |
 
 Every event also has `guild_id`, `channel_id` (the text channel) and `voice_channel_id`.
 

@@ -39,6 +39,16 @@ const load = (identifier: string, base: string) => {
         tracks: ["p1", "p2", "p3"].map((t) => track(t)),
       },
     }
+  const mix = identifier.match(/^https:\/\/www\.youtube\.com\/watch\?v=(.+)&list=RD\1$/)?.[1]
+  if (mix)
+    return {
+      loadType: "playlist",
+      data: {
+        info: { name: "Mix", selectedTrack: 0 },
+        pluginInfo: {},
+        tracks: [mix, "a", `${mix}+`].map((t) => track(t)),
+      },
+    }
   if (identifier.startsWith(`${base}/track/`))
     return { loadType: "track", data: track(identifier.split("/").at(-1) ?? "") }
   if (identifier.endsWith(":empty")) return { loadType: "empty", data: {} }
@@ -70,7 +80,20 @@ afterEach(() => {
   for (const c of cleanups.splice(0)) c()
 })
 
-const setup = async (options: { failSession?: boolean; attach?: boolean; music?: Partial<MusicOptions> } = {}) => {
+const LYRICS = {
+  sourceName: "youtube",
+  provider: "test",
+  text: null,
+  lines: [
+    { timestamp: 0, duration: 4000, line: "first line", plugin: {} },
+    { timestamp: 5000, duration: 4000, line: "second line", plugin: {} },
+  ],
+  plugin: {},
+}
+
+const setup = async (
+  options: { failSession?: boolean; attach?: boolean; noLyrics?: boolean; music?: Partial<MusicOptions> } = {},
+) => {
   const requests: Req[] = []
   const handshakes: Headers[] = []
   const sockets: Bun.ServerWebSocket<unknown>[] = []
@@ -98,6 +121,15 @@ const setup = async (options: { failSession?: boolean; attach?: boolean; music?:
       })
       if (url.pathname === "/v4/loadtracks")
         return Response.json(load(url.searchParams.get("identifier") ?? "", `http://localhost:${srv.port}`))
+      if (url.pathname === "/v4/info")
+        return Response.json({ plugins: options.noLyrics ? [] : [{ name: "lavalyrics-plugin", version: "1.1.0" }] })
+      if (url.pathname === "/v4/lyrics") {
+        if (options.noLyrics)
+          return Response.json({ status: 404, error: "Not Found", path: url.pathname }, { status: 404 })
+        if (url.searchParams.get("track") === "enc:silent")
+          return Response.json({ message: "Lyrics not found" }, { status: 404 })
+        return Response.json(LYRICS)
+      }
       if (req.method === "DELETE") return new Response(null, { status: 204 })
       if (failPlayers && url.pathname.includes("/players/"))
         return Response.json({ message: "player broke" }, { status: 500 })
@@ -872,5 +904,115 @@ describe("edge cases", () => {
     await Bun.sleep(20)
     expect(t.current()).toBe("b")
     expect(t.typed("playerDisconnect")).toEqual([])
+  })
+})
+
+describe("lyrics", () => {
+  test("$lyrics, $trackLyrics and $lyricsLine for the current track, fetched once", async () => {
+    const t = await setup()
+    await t.exec("$playTrack[v1;a]")
+    expect(await t.exec("$lyrics")).toBe("first line\nsecond line")
+    expect(JSON.parse(await t.exec("$trackLyrics"))).toEqual({
+      sourceName: "youtube",
+      provider: "test",
+      text: "first line\nsecond line",
+      synced: true,
+      lines: [
+        { timestamp: 0, duration: 4000, line: "first line" },
+        { timestamp: 5000, duration: 4000, line: "second line" },
+      ],
+    })
+    expect(await t.exec("$lyricsLine|$lyricsLine[6000]")).toBe("first line|second line")
+    const asked = t.requests.filter((r) => r.path === "/v4/lyrics")
+    expect(asked.map((r) => r.query)).toEqual(["?track=enc%3Aa&skipTrackSource=false"])
+  })
+
+  test("$lyrics with a query loads the first result, and a track without lyrics gives nothing", async () => {
+    const t = await setup()
+    expect(await t.exec("$lyrics[some song]")).toBe("first line\nsecond line")
+    expect(t.requests.find((r) => r.path === "/v4/lyrics")?.query).toContain("enc%3Asome%20song")
+    expect(await t.exec("$lyrics[silent]|$trackLyrics[silent]")).toBe("|")
+    await expect(t.exec("$lyrics")).rejects.toThrow("$lyrics needs a music player")
+  })
+
+  test("a clear error without the LavaLyrics plugin", async () => {
+    const t = await setup({ noLyrics: true })
+    await t.exec("$playTrack[v1;a]")
+    await expect(t.exec("$lyrics")).rejects.toThrow("Lyrics need the LavaLyrics plugin")
+  })
+})
+
+describe("autoplay", () => {
+  test("plays a related track from the YouTube mix when the queue ends, without repeats", async () => {
+    const t = await setup()
+    expect(await t.exec("$autoplay")).toBe("false")
+    await t.exec("$playTrack[v1;a]$setAutoplay[on]")
+    expect(await t.exec("$autoplay")).toBe("true")
+    t.end("a")
+    await until(() => t.current() === "a+")
+    expect(t.requests.filter((r) => r.path === "/v4/loadtracks").at(-1)?.query).toBe(
+      `?identifier=${encodeURIComponent("https://www.youtube.com/watch?v=a&list=RDa")}`,
+    )
+    expect(await t.exec("$trackInfo[requester]")).toBe("")
+    t.end("a+")
+    await until(() => t.current() === "a++")
+    expect(t.typed("queueEnd")).toEqual([])
+    await t.exec("$setAutoplay[off]")
+    t.end("a++")
+    await until(() => t.typed("queueEnd").length === 1)
+  })
+})
+
+describe("24/7 and idle leave", () => {
+  test("leaves after the queue ended for idleTimeout and emits idleLeave", async () => {
+    const t = await setup({ music: { idleTimeout: 30 } })
+    await t.exec("$playTrack[v1;a]")
+    t.end("a")
+    await until(() => t.typed("idleLeave").length === 1)
+    expect(t.typed("idleLeave")[0]?.event).toMatchObject({ guild_id: "g1", voice_channel_id: "v1", reason: "queueEnd" })
+    expect(t.gateway.at(-1)?.d.channel_id).toBeNull()
+    expect(t.p()).toBeUndefined()
+  })
+
+  test("$set247 keeps the bot in voice and $setIdleTimeout overrides the option", async () => {
+    const t = await setup({ music: { idleTimeout: 30 } })
+    await t.exec("$playTrack[v1;a]$set247[on]")
+    expect(await t.exec("$is247|$idleTimeout")).toBe("true|30")
+    t.end("a")
+    await until(() => t.typed("queueEnd").length === 1)
+    await Bun.sleep(80)
+    expect(t.p()).toBeDefined()
+    await t.exec("$setIdleTimeout[0]$set247[off]")
+    await Bun.sleep(80)
+    expect(t.p()).toBeDefined()
+    await t.exec("$setIdleTimeout[20ms]")
+    expect(await t.exec("$idleTimeout")).toBe("20")
+    await until(() => t.p() === undefined)
+    await expect(t.exec("$setIdleTimeout[30d]")).rejects.toThrow("longer than about 24.8 days")
+  })
+
+  test("leaves a voice channel that stayed empty, and a listener coming back cancels it", async () => {
+    const t = await setup({ music: { idleTimeout: 60 } })
+    const voice = [
+      { channel_id: "v1", user_id: BOT.id },
+      { channel_id: "v1", user_id: "u1", member: { user: { bot: false } } },
+      { channel_id: "v1", user_id: "b2", member: { user: { bot: true } } },
+    ]
+    t.client.cache.raw.guilds.set("g1", { id: "g1", voice_states: voice } as never)
+    await t.exec("$playTrack[v1;a]")
+    const away = () => {
+      t.client.cache.raw.guilds.set("g1", { id: "g1", voice_states: voice.filter((v) => v.user_id !== "u1") } as never)
+      t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: null, user_id: "u1", session_id: "x" })
+    }
+    away()
+    await Bun.sleep(20)
+    t.client.cache.raw.guilds.set("g1", { id: "g1", voice_states: voice } as never)
+    t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: "v1", user_id: "u1", session_id: "x" })
+    await Bun.sleep(80)
+    expect(t.p()).toBeDefined()
+    away()
+    await until(() => t.typed("idleLeave").length === 1)
+    expect(t.typed("idleLeave")[0]?.event).toMatchObject({ reason: "empty" })
+    expect(t.p()).toBeUndefined()
   })
 })
