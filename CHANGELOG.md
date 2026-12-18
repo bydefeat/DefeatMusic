@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Autoplay, 24/7 and the idle timeout are saved per server in the client's store under `music:<guild id>` instead of being lost on restart. They are read once per server, the first time a function or `$playTrack` needs them. A server with 24/7 on remembers the voice channel of its player and, after a restart, joins it again once Lavalink is ready and the server is available; `$leaveMusic`, `$set247[off]`, a disconnect or a failed join forget it.
+
 ## 1.4.0
 
 - Lyrics: `$lyrics[query?]` (plain text), `$trackLyrics[query?]` (with `synced` and timed `lines`) and `$lyricsLine[position?]` (the synced line at a time of the playing track). They need the LavaLyrics plugin on the Lavalink server and error with `Lyrics need the LavaLyrics plugin` without it. The playing track's lyrics are fetched once; each fetch counts toward `requestsPerMinute`.

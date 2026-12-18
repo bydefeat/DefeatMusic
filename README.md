@@ -187,7 +187,7 @@ plugins:
       youtube: true
 ```
 
-Autoplay, 24/7 and the idle timeout are kept per server while the bot runs, not across restarts.
+Autoplay, 24/7 and the idle timeout are saved per server in the client's `store` under `music:<guild id>`, read the first time a server needs them. With a lasting store such as `sqliteStore()` they survive restarts, and a server with 24/7 on whose player was in a voice channel when the bot stopped joins that channel again once Lavalink and the server are ready. With the default `memoryStore()` they last while the bot runs.
 
 ### Connection
 

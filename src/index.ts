@@ -55,6 +55,19 @@ interface GuildSettings {
   autoplay: boolean
   stay: boolean
   idleTimeout?: number
+  voice?: string
+}
+
+const KEY = (guild: string) => `music:${guild}`
+
+const parseSettings = (v: unknown): GuildSettings => {
+  const s = (v && typeof v === "object" ? v : {}) as Record<string, unknown>
+  return {
+    autoplay: s.autoplay === true,
+    stay: s.stay === true,
+    idleTimeout: typeof s.idleTimeout === "number" ? s.idleTimeout : undefined,
+    voice: typeof s.voice === "string" ? s.voice : undefined,
+  }
 }
 
 export const LOOP_MODES = ["none", "track", "queue"] as const
@@ -145,6 +158,8 @@ const voiceOf = (p: Player) => {
 export class Lavalink {
   readonly players = new Map<string, Player>()
   readonly settings = new Map<string, GuildSettings>()
+  private readonly loading = new Map<string, Promise<GuildSettings>>()
+  private readonly pending = new Set<string>()
   private readonly inVoice = new Set<string>()
   private readonly requests = new Map<string, number[]>()
   sessionId?: string
@@ -181,6 +196,8 @@ export class Lavalink {
       this.client?.listeners.delete(this.listener)
       this.client?.voiceGuards.delete(this.guard)
       this.client = client
+      this.settings.clear()
+      this.pending.clear()
       client.listeners.add(this.listener)
     }
     client.voiceGuards.add(this.guard)
@@ -255,7 +272,9 @@ export class Lavalink {
         resuming: true,
         timeout: Math.round(this.options.resumeTimeout / 1000),
       }).catch((e) => this.client?.report(e))
-      if (!m.resumed) for (const p of this.players.values()) await this.restore(p).catch((e) => this.client?.report(e))
+      if (m.resumed) return
+      for (const p of this.players.values()) await this.restore(p).catch((e) => this.client?.report(e))
+      await this.rejoinAll().catch((e) => this.client?.report(e))
       return
     }
     const p = this.players.get(m.guildId as string)
@@ -310,6 +329,10 @@ export class Lavalink {
       this.connect((d.user as { id: string }).id)
       return
     }
+    if (event === "GUILD_CREATE") {
+      if (!d.unavailable && this.connected && this.pending.delete(d.id as string)) this.rejoin(d.id as string)
+      return
+    }
     if (event === "GUILD_DELETE") {
       if (d.unavailable) return
       this.inVoice.delete(d.id as string)
@@ -331,6 +354,8 @@ export class Lavalink {
         return
       }
       p.voiceChannel = d.channel_id as string
+      const s = this.settings.get(p.guild)
+      if (s?.stay && s.voice !== p.voiceChannel) this.persist(p.guild)
       p.voice.sessionId = d.session_id as string
       this.sendVoice(p)
       this.idle(p)
@@ -392,6 +417,73 @@ export class Lavalink {
       ...(p.current ? { track: { encoded: p.current.encoded }, position } : {}),
     })
     at(p, position)
+  }
+
+  async guildSettings(guild: string): Promise<GuildSettings> {
+    const known = this.settings.get(guild)
+    if (known) return known
+    let load = this.loading.get(guild)
+    if (!load) {
+      load = this.read(guild).finally(() => this.loading.delete(guild))
+      this.loading.set(guild, load)
+    }
+    return load
+  }
+
+  private async read(guild: string): Promise<GuildSettings> {
+    const client = this.client
+    const s = parseSettings(client ? await client.baseStore.get(KEY(guild)) : undefined)
+    if (client === this.client && !this.settings.has(guild)) this.settings.set(guild, s)
+    return this.settings.get(guild) ?? s
+  }
+
+  async configure(guild: string, change: Partial<GuildSettings>): Promise<void> {
+    this.settings.set(guild, { ...(await this.guildSettings(guild)), ...change })
+    const p = this.players.get(guild)
+    if (p) this.idle(p)
+    await this.save(guild)
+  }
+
+  private async save(guild: string): Promise<void> {
+    const s = this.settings.get(guild)
+    if (!s || !this.client) return
+    s.voice = s.stay ? this.players.get(guild)?.voiceChannel : undefined
+    const { autoplay, stay, idleTimeout, voice } = s
+    await this.client.baseStore.set(KEY(guild), {
+      autoplay,
+      stay,
+      ...(idleTimeout === undefined ? {} : { idleTimeout }),
+      ...(voice ? { voice } : {}),
+    })
+  }
+
+  private persist(guild: string): void {
+    this.save(guild).catch((e) => this.client?.report(e))
+  }
+
+  private async rejoinAll(): Promise<void> {
+    const client = this.client
+    if (!client) return
+    for (const [key, value] of await client.baseStore.list(KEY(""))) {
+      const guild = key.slice(KEY("").length)
+      const s = this.settings.get(guild) ?? parseSettings(value)
+      if (!s.stay || !s.voice || this.players.has(guild) || client !== this.client) continue
+      this.settings.set(guild, s)
+      if (client.cache.guilds.has(guild)) this.rejoin(guild)
+      else this.pending.add(guild)
+    }
+  }
+
+  private rejoin(guild: string): void {
+    const s = this.settings.get(guild)
+    if (!s?.stay || !s.voice || this.players.has(guild) || this.busy(guild)) return
+    const p = this.player(guild)
+    this.join(p, s.voice).catch((e) => {
+      this.client?.report(e)
+      if (this.players.get(guild) !== p || p.joining || p.current || p.queue.length) return
+      const end = p.voiceChannel ? this.leave(guild) : this.destroy(guild)
+      end.catch((e) => this.client?.report(e))
+    })
   }
 
   busy(guild: string): boolean {
@@ -607,6 +699,7 @@ export class Lavalink {
     if (!p) return
     this.players.delete(guild)
     this.idle(p, true)
+    if (this.settings.get(guild)?.voice) this.persist(guild)
     p.joining?.reject(new DefeatError("The player was destroyed"))
     if (this.sessionId) await this.rest("DELETE", `/v4/sessions/${this.sessionId}/players/${guild}`).catch(() => {})
   }
@@ -679,12 +772,9 @@ const functions = (music: Lavalink) => {
     return data
   }
   const text = (l: Lyrics) => l.text ?? l.lines?.map((x) => x.line).join("\n") ?? ""
-  const setting = (ctx: Ctx, fn: string, change: Partial<GuildSettings>) => {
-    const guild = contextGuild(ctx, fn)
-    music.settings.set(guild, { autoplay: false, stay: false, ...music.settings.get(guild), ...change })
-    const p = music.players.get(guild)
-    if (p) music.idle(p)
-  }
+  const setting = (ctx: Ctx, fn: string, change: Partial<GuildSettings>) =>
+    music.configure(contextGuild(ctx, fn), change)
+  const settings = (ctx: Ctx, fn: string) => music.guildSettings(contextGuild(ctx, fn))
 
   return [
     defineFunction({
@@ -699,6 +789,7 @@ const functions = (music: Lavalink) => {
             )
         }
         busy()
+        await music.guildSettings(guild)
         const { tracks, playlist } = await resolve(ctx, "$playTrack", query, engine)
         if (!tracks.length) throw new DefeatError(`Nothing found for "${query}"`)
         busy()
@@ -1009,7 +1100,7 @@ const functions = (music: Lavalink) => {
     }),
     defineFunction({
       name: "$autoplay",
-      run: (ctx) => music.settings.get(contextGuild(ctx, "$autoplay"))?.autoplay ?? false,
+      run: async (ctx) => (await settings(ctx, "$autoplay")).autoplay,
     }),
     defineFunction({
       name: "$set247",
@@ -1018,7 +1109,7 @@ const functions = (music: Lavalink) => {
     }),
     defineFunction({
       name: "$is247",
-      run: (ctx) => music.settings.get(contextGuild(ctx, "$is247"))?.stay ?? false,
+      run: async (ctx) => (await settings(ctx, "$is247")).stay,
     }),
     defineFunction({
       name: "$setIdleTimeout",
@@ -1026,12 +1117,16 @@ const functions = (music: Lavalink) => {
       run: (ctx, duration) => {
         const ms = parseDuration(duration)
         if (ms > 2_147_483_647) throw new DefeatError(`$setIdleTimeout: "${duration}" is longer than about 24.8 days`)
-        setting(ctx, "$setIdleTimeout", { idleTimeout: Math.round(ms) })
+        return setting(ctx, "$setIdleTimeout", { idleTimeout: Math.round(ms) })
       },
     }),
     defineFunction({
       name: "$idleTimeout",
-      run: (ctx) => music.idleTimeout(contextGuild(ctx, "$idleTimeout")),
+      run: async (ctx) => {
+        const guild = contextGuild(ctx, "$idleTimeout")
+        await music.guildSettings(guild)
+        return music.idleTimeout(guild)
+      },
     }),
   ]
 }

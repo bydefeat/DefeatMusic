@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { Container, compile, DefeatClient, run } from "@bydefeat/defeatscript"
+import { Container, compile, DefeatClient, memoryStore, run, type Store } from "@bydefeat/defeatscript"
 import { defeatMusic, type MusicOptions } from "@/index"
 
 const BOT = { id: "900", username: "bot", discriminator: "0", global_name: null, avatar: null }
@@ -92,7 +92,13 @@ const LYRICS = {
 }
 
 const setup = async (
-  options: { failSession?: boolean; attach?: boolean; noLyrics?: boolean; music?: Partial<MusicOptions> } = {},
+  options: {
+    failSession?: boolean
+    attach?: boolean
+    noLyrics?: boolean
+    music?: Partial<MusicOptions>
+    store?: Store
+  } = {},
 ) => {
   const requests: Req[] = []
   const handshakes: Headers[] = []
@@ -148,7 +154,12 @@ const setup = async (
   const base = `http://localhost:${server.port}`
   const ext = defeatMusic({ url: `${base}/`, password: "pw", ...options.music })
   const errors: unknown[] = []
-  const client = new DefeatClient({ token: "t", extensions: [ext], onError: (e) => errors.push(e) })
+  const client = new DefeatClient({
+    token: "t",
+    extensions: [ext],
+    store: options.store,
+    onError: (e) => errors.push(e),
+  })
   cleanups.push(() => {
     ext.lavalink.close()
     server.stop(true)
@@ -1014,5 +1025,74 @@ describe("24/7 and idle leave", () => {
     await until(() => t.typed("idleLeave").length === 1)
     expect(t.typed("idleLeave")[0]?.event).toMatchObject({ reason: "empty" })
     expect(t.p()).toBeUndefined()
+  })
+})
+
+describe("saved settings", () => {
+  test("survive a new client and extension on the same store, loaded once per server", async () => {
+    const store = memoryStore()
+    const first = await setup({ store })
+    await first.exec("$setAutoplay[on]$setIdleTimeout[30s]")
+    expect(store.get("music:g1")).toEqual({ autoplay: true, stay: false, idleTimeout: 30_000 })
+    let gets = 0
+    const slow: Store = {
+      ...store,
+      get: async (key) => {
+        gets++
+        await Bun.sleep(10)
+        return store.get(key)
+      },
+    }
+    const second = await setup({ store: slow, music: { idleTimeout: 5 } })
+    expect(await Promise.all([second.exec("$autoplay"), second.exec("$is247"), second.exec("$idleTimeout")])).toEqual([
+      "true",
+      "false",
+      "30000",
+    ])
+    expect(gets).toBe(1)
+    await second.exec("$setIdleTimeout[0]$setAutoplay[off]")
+    expect(store.get("music:g1")).toEqual({ autoplay: false, stay: false, idleTimeout: 0 })
+  })
+
+  test("24/7 saves the voice channel and joins it again once the server is ready", async () => {
+    const store = memoryStore()
+    const first = await setup({ store })
+    await first.exec("$set247[on]$playTrack[v1;a]")
+    await until(() => (store.get("music:g1") as { voice?: string } | undefined)?.voice === "v1")
+    first.ext.lavalink.close()
+    const second = await setup({ store })
+    await Bun.sleep(30)
+    expect(second.gateway).toEqual([])
+    second.dispatch("GUILD_CREATE", { id: "g1" })
+    await until(() => second.playerPatches().length > 0)
+    expect(second.gateway).toEqual([
+      { op: 4, d: { guild_id: "g1", channel_id: "v1", self_mute: false, self_deaf: true } as never },
+    ])
+    expect(second.lastBody()).toMatchObject({ voice: { channelId: "v1" } })
+    expect(await second.exec("$is247|$hasPlayer")).toBe("true|true")
+    await second.exec("$leaveMusic")
+    await until(() => (store.get("music:g1") as { voice?: string } | undefined)?.voice === undefined)
+    const third = await setup({ store })
+    third.client.cache.raw.guilds.set("g1", { id: "g1" } as never)
+    third.sockets[0]?.close()
+    await until(() => third.ext.lavalink.sessionId === "s2", 4000)
+    await Bun.sleep(30)
+    expect(third.gateway).toEqual([])
+  })
+
+  test("a server already in the cache is joined when Lavalink is ready, and a failed join forgets the channel", async () => {
+    const store = memoryStore()
+    store.set("music:g1", { autoplay: false, stay: true, voice: "v9" })
+    const t = await setup({ store, attach: false })
+    t.client.cache.raw.guilds.set("g1", { id: "g1" } as never)
+    t.client.gatewaySend = () => {}
+    t.client.user = { id: "900" } as never
+    t.ext.lavalink.attach(t.client)
+    await until(() => t.p() !== undefined)
+    expect(t.p()?.joining?.channel).toBe("v9")
+    t.p()?.joining?.reject(new Error("gone"))
+    await until(() => t.p() === undefined)
+    await until(() => (store.get("music:g1") as { voice?: string } | undefined)?.voice === undefined)
+    expect(store.get("music:g1")).toEqual({ autoplay: false, stay: true })
   })
 })
