@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
 - Lyrics: `$lyrics[query?]` (plain text), `$trackLyrics[query?]` (with `synced` and timed `lines`) and `$lyricsLine[position?]` (the synced line at a time of the playing track). They need the LavaLyrics plugin on the Lavalink server and error with `Lyrics need the LavaLyrics plugin` without it. The playing track's lyrics are fetched once; each fetch counts toward `requestsPerMinute`.
 - Autoplay: `$setAutoplay[on|off]` and `$autoplay`. When the queue runs out, a related track that is not in the history or the queue plays instead of `queueEnd`: the YouTube mix of the last track, Spotify recommendations through LavaSrc, otherwise a search for its artist.
