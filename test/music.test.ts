@@ -98,6 +98,7 @@ const setup = async (
     noLyrics?: boolean
     music?: Partial<MusicOptions>
     store?: Store
+    mixDelay?: number
   } = {},
 ) => {
   const requests: Req[] = []
@@ -125,6 +126,8 @@ const setup = async (
         query: url.search,
         body: text ? JSON.parse(text) : undefined,
       })
+      if (options.mixDelay && (url.searchParams.get("identifier") ?? "").includes("list=RD"))
+        await Bun.sleep(options.mixDelay)
       if (url.pathname === "/v4/loadtracks")
         return Response.json(load(url.searchParams.get("identifier") ?? "", `http://localhost:${srv.port}`))
       if (url.pathname === "/v4/info")
@@ -972,6 +975,48 @@ describe("autoplay", () => {
     t.end("a++")
     await until(() => t.typed("queueEnd").length === 1)
   })
+
+  const looking = async () => {
+    const t = await setup({ mixDelay: 100 })
+    await t.exec("$playTrack[v1;a]$setAutoplay[on]")
+    t.end("a")
+    await until(() => t.requests.some((r) => r.query.includes("RD")))
+    return t
+  }
+  const mixes = (t: Awaited<ReturnType<typeof setup>>) => t.requests.filter((r) => r.query.includes("RD")).length
+
+  test("$stopTrack during the lookup keeps the player stopped", async () => {
+    const t = await looking()
+    await t.exec("$stopTrack")
+    await Bun.sleep(150)
+    expect(t.current()).toBeUndefined()
+    expect(t.lastBody()).toEqual({ track: { encoded: null } })
+  })
+
+  test("$leaveMusic during the lookup sends nothing after the player is deleted", async () => {
+    const t = await looking()
+    await t.exec("$leaveMusic")
+    await Bun.sleep(150)
+    expect(t.p()).toBeUndefined()
+    expect(t.requests.at(-1)?.method).toBe("DELETE")
+  })
+
+  test("$playTrack during the lookup plays its track and drops the related one", async () => {
+    const t = await looking()
+    await t.exec("$playTrack[v1;b]")
+    await Bun.sleep(150)
+    expect(t.current()).toBe("b")
+    expect(t.titles()).toEqual([])
+    expect(t.playerPatches().some((r) => JSON.stringify(r.body).includes("enc:a+"))).toBe(false)
+  })
+
+  test("$skipTrack during the lookup does not look up again", async () => {
+    const t = await looking()
+    await expect(t.exec("$skipTrack")).rejects.toThrow("needs a track to be playing")
+    await until(() => t.current() === "a+")
+    expect(t.p()?.history.map((x) => x.info.title)).toEqual(["a"])
+    expect(mixes(t)).toBe(1)
+  })
 })
 
 describe("24/7 and idle leave", () => {
@@ -1026,9 +1071,29 @@ describe("24/7 and idle leave", () => {
     expect(t.typed("idleLeave")[0]?.event).toMatchObject({ reason: "empty" })
     expect(t.p()).toBeUndefined()
   })
+
+  test("no idle leave after close", async () => {
+    const t = await setup({ music: { idleTimeout: 30 } })
+    await t.exec("$playTrack[v1;a]")
+    t.end("a")
+    await until(() => t.typed("queueEnd").length === 1)
+    t.ext.lavalink.close()
+    t.dispatch("VOICE_STATE_UPDATE", { guild_id: "g1", channel_id: "v1", user_id: "555", session_id: "x" })
+    await Bun.sleep(80)
+    expect(t.typed("idleLeave")).toEqual([])
+    expect(t.gateway.some((g) => g.d.channel_id === null)).toBe(false)
+  })
 })
 
 describe("saved settings", () => {
+  test("settings changed at once are all kept", async () => {
+    const store = memoryStore()
+    const t = await setup({ store })
+    await Promise.all([t.exec("$setAutoplay[on]"), t.exec("$set247[on]"), t.exec("$setIdleTimeout[5s]")])
+    expect(await t.exec("$autoplay|$is247|$idleTimeout")).toBe("true|true|5000")
+    expect(store.get("music:g1")).toEqual({ autoplay: true, stay: true, idleTimeout: 5000 })
+  })
+
   test("survive a new client and extension on the same store, loaded once per server", async () => {
     const store = memoryStore()
     const first = await setup({ store })
@@ -1080,7 +1145,7 @@ describe("saved settings", () => {
     expect(third.gateway).toEqual([])
   })
 
-  test("a server already in the cache is joined when Lavalink is ready, and a failed join forgets the channel", async () => {
+  test("a server already in the cache is joined when Lavalink is ready, and a failed join keeps the channel", async () => {
     const store = memoryStore()
     store.set("music:g1", { autoplay: false, stay: true, voice: "v9" })
     const t = await setup({ store, attach: false })
@@ -1092,7 +1157,8 @@ describe("saved settings", () => {
     expect(t.p()?.joining?.channel).toBe("v9")
     t.p()?.joining?.reject(new Error("gone"))
     await until(() => t.p() === undefined)
-    await until(() => (store.get("music:g1") as { voice?: string } | undefined)?.voice === undefined)
-    expect(store.get("music:g1")).toEqual({ autoplay: false, stay: true })
+    await Bun.sleep(20)
+    expect(store.get("music:g1")).toEqual({ autoplay: false, stay: true, voice: "v9" })
+    expect(t.ext.lavalink.settings.get("g1")?.voice).toBe("v9")
   })
 })

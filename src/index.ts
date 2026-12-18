@@ -92,6 +92,7 @@ interface Player {
   ping: number
   idle?: { reason: string; timer: ReturnType<typeof setTimeout> }
   lyrics?: { encoded: string; data: Lyrics | null }
+  autoplay?: Promise<Track | undefined>
 }
 
 const HISTORY = 50
@@ -198,8 +199,8 @@ export class Lavalink {
       this.client = client
       this.settings.clear()
       this.pending.clear()
-      client.listeners.add(this.listener)
     }
+    client.listeners.add(this.listener)
     client.voiceGuards.add(this.guard)
     this.closed = false
     if (client.user) this.connect(client.user.id)
@@ -207,6 +208,7 @@ export class Lavalink {
 
   close(): void {
     this.closed = true
+    this.client?.listeners.delete(this.listener)
     this.client?.voiceGuards.delete(this.guard)
     clearTimeout(this.timer)
     for (const p of this.players.values()) this.idle(p, true)
@@ -438,7 +440,7 @@ export class Lavalink {
   }
 
   async configure(guild: string, change: Partial<GuildSettings>): Promise<void> {
-    this.settings.set(guild, { ...(await this.guildSettings(guild)), ...change })
+    this.settings.set(guild, Object.assign(await this.guildSettings(guild), change))
     const p = this.players.get(guild)
     if (p) this.idle(p)
     await this.save(guild)
@@ -481,7 +483,7 @@ export class Lavalink {
     this.join(p, s.voice).catch((e) => {
       this.client?.report(e)
       if (this.players.get(guild) !== p || p.joining || p.current || p.queue.length) return
-      const end = p.voiceChannel ? this.leave(guild) : this.destroy(guild)
+      const end = p.voiceChannel ? this.leave(guild, true) : this.destroy(guild, true)
       end.catch((e) => this.client?.report(e))
     })
   }
@@ -595,10 +597,17 @@ export class Lavalink {
       p.history = [...p.history, prev].slice(-HISTORY)
       if (p.loop === "queue" && how !== "fail") p.queue.push(prev, ...dropped)
     }
-    const next =
-      p.queue.shift() ?? (prev && this.settings.get(p.guild)?.autoplay ? await this.related(p, prev) : undefined)
+    const next = p.queue.shift()
     if (next) return this.start(p, next)
     p.current = undefined
+    if (prev && this.settings.get(p.guild)?.autoplay) {
+      const lookup = this.related(p, prev)
+      p.autoplay = lookup
+      const found = await lookup
+      if (p.autoplay !== lookup || this.players.get(p.guild) !== p || p.current || p.queue.length) return
+      p.autoplay = undefined
+      if (found) return this.start(p, found)
+    }
     if (how !== "finish") await this.update(p, { track: { encoded: null } })
     if (prev) this.emit("queueEnd", p, {})
     this.idle(p)
@@ -624,6 +633,7 @@ export class Lavalink {
   }
 
   async start(p: Player, track: Track): Promise<void> {
+    p.autoplay = undefined
     p.current = track
     at(p, 0)
     this.idle(p)
@@ -633,6 +643,7 @@ export class Lavalink {
   async stop(p: Player): Promise<void> {
     p.queue = []
     p.current = undefined
+    p.autoplay = undefined
     this.idle(p)
     await this.update(p, { track: { encoded: null } })
   }
@@ -640,7 +651,7 @@ export class Lavalink {
   idle(p: Player, off = false): void {
     const ms = this.idleTimeout(p.guild)
     const reason =
-      off || this.settings.get(p.guild)?.stay || !ms || this.players.get(p.guild) !== p
+      off || this.closed || this.settings.get(p.guild)?.stay || !ms || this.players.get(p.guild) !== p
         ? undefined
         : !p.current && !p.queue.length
           ? "queueEnd"
@@ -694,21 +705,21 @@ export class Lavalink {
     }
   }
 
-  async destroy(guild: string): Promise<void> {
+  async destroy(guild: string, keep = false): Promise<void> {
     const p = this.players.get(guild)
     if (!p) return
     this.players.delete(guild)
     this.idle(p, true)
-    if (this.settings.get(guild)?.voice) this.persist(guild)
+    if (!keep && this.settings.get(guild)?.voice) this.persist(guild)
     p.joining?.reject(new DefeatError("The player was destroyed"))
     if (this.sessionId) await this.rest("DELETE", `/v4/sessions/${this.sessionId}/players/${guild}`).catch(() => {})
   }
 
-  async leave(guild: string): Promise<void> {
+  async leave(guild: string, keep = false): Promise<void> {
     if (!this.players.has(guild)) return
     this.inVoice.delete(guild)
     this.client?.gatewaySend(4, { guild_id: guild, channel_id: null, self_mute: false, self_deaf: false })
-    return this.destroy(guild)
+    return this.destroy(guild, keep)
   }
 
   position(p: Player): number {

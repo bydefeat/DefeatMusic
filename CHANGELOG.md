@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1
+
+- Fixed: `$stopTrack`, `$leaveMusic` or `$playTrack` while autoplay looked up a related track no longer has the related track start anyway, recreate the left player on Lavalink or play before the new track. `$skipTrack` during the lookup errors instead of looking up twice and adding the finished track to the history again.
+- Fixed: a failed join after a restart no longer forgets the saved 24/7 voice channel; `$leaveMusic`, `$set247[off]` and a disconnect still do.
+- Fixed: no idle leave after the extension was closed.
+- Fixed: settings changed at the same time, such as `$setAutoplay` and `$set247` in parallel commands, are all kept instead of one overwriting the other.
+
 ## 1.5.0
 
 - Autoplay, 24/7 and the idle timeout are saved per server in the client's store under `music:<guild id>` instead of being lost on restart. They are read once per server, the first time a function or `$playTrack` needs them. A server with 24/7 on remembers the voice channel of its player and, after a restart, joins it again once Lavalink is ready and the server is available; `$leaveMusic`, `$set247[off]`, a disconnect or a failed join forget it.
