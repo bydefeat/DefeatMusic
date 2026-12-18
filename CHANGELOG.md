@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
 - Autoplay, 24/7 and the idle timeout are saved per server in the client's store under `music:<guild id>` instead of being lost on restart. They are read once per server, the first time a function or `$playTrack` needs them. A server with 24/7 on remembers the voice channel of its player and, after a restart, joins it again once Lavalink is ready and the server is available; `$leaveMusic`, `$set247[off]`, a disconnect or a failed join forget it.
 
